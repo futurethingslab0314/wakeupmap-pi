@@ -28,6 +28,8 @@ let dayCounter = 1; // Day 計數器
         // 軌跡線相關
 let trajectoryLayer = null; // 軌跡線圖層
 let trajectoryData = []; // 軌跡點數據
+let awakeningHistory = null;
+let awakeningHistoryRequest = null;
 let historyMarkersLayer = null; // 歷史點位圖層
 
 // 新增：狀態管理
@@ -81,7 +83,7 @@ function updateResultData(data) {
         }
         
         // 🔧 地圖初始化已統一到 loadHistoryTrajectory，這裡不再重複調用
-        console.log('🗺️ updateResultData: 座標已更新，等待統一的地圖初始化');
+        console.log('🗺️ updateResultData: 座標已更新，等待結果地圖初始化');
     }
 
     // 更新問候語
@@ -276,9 +278,9 @@ window.addEventListener('piStoryReady', (event) => {
         updateResultData(resultData);
         setState('result');
 
-        setTimeout(() => {
-            loadHistoryTrajectory();
-        }, 50);
+        void showAwakeningMap(window.currentCityData, resultData.greeting).catch(error => {
+            console.warn('無法顯示甦醒地圖', error);
+        });
 
         const storyElement = document.getElementById('storyText');
         if (storyElement && finalStory) {
@@ -490,6 +492,9 @@ function updateConnectionStatus(connected) {
                     console.warn(`⚠️ 未知的狀態: ${newState}`);
             }
 
+            if (newState === 'waiting' || newState === 'loading') {
+                void showHistoryOverview();
+            }
             console.log(`✅ 狀態切換完成: ${newState}`);
 
         } catch (e) {
@@ -789,6 +794,7 @@ function updateConnectionStatus(connected) {
         
         console.log('🌅 開始這一天被呼叫 (完整版本)');
         window.currentCityData = null;
+        const recordedAt = new Date().toISOString();
         window.debugStartTheDay = 'INITIALIZED';
 
         // 標記這是完整版本
@@ -817,7 +823,14 @@ function updateConnectionStatus(connected) {
                     latitude: record.latitude,
                     longitude: record.longitude,
                     timezone: record.wakeTimeZone,
-                    sharedWakeRecordId: record.id
+                    recordedAt: record.wakePressedAt || record.recordedAtDate || record.recordedAt || recordedAt,
+                    id: record.id,
+                    sharedWakeRecordId: record.id,
+                    wakeTargetCity: record.wakeTargetCity,
+                    wakeTargetCityZh: record.wakeTargetCityZh,
+                    wakeTargetLatitude: record.wakeTargetLatitude,
+                    wakeTargetLongitude: record.wakeTargetLongitude,
+                    wakeDistanceKm: record.wakeDistanceKm
                 };
                 window.currentCityData = city;
                 await displayAwakeningResult(city);
@@ -904,6 +917,7 @@ function updateConnectionStatus(connected) {
                 // 🌍 設定全域變數供樹莓派提取使用 (修正時區欄位格式)
                 window.currentCityData = {
                     ...data.city,
+                    recordedAt,
                     timezone: data.city.timezone?.timeZoneId || data.city.timezone || 'UTC'
                 };
                 console.log('🔗 已設定 window.currentCityData 供後端提取:', window.currentCityData);
@@ -1865,8 +1879,8 @@ function updateResultData(data) {
                 coordinatesEl.textContent = `${data.latitude.toFixed(4)}, ${data.longitude.toFixed(4)}`;
             }
             
-            // 🔧 不在這裡初始化地圖，統一在 loadHistoryTrajectory 中處理
-            console.log('🗺️ 座標已更新，等待統一的地圖初始化...');
+            // 🔧 不在這裡初始化地圖，統一在 結果地圖中處理
+            console.log('🗺️ 座標已更新，等待結果地圖初始化...');
         }
         
         // 🔧 修復：不清空故事文字，保持 piStoryReady 事件處理器設置的故事內容
@@ -2372,7 +2386,7 @@ function initMainInteractiveMap(lat, lon, city, country) {
         mainInteractiveMap = null;
     }
     
-    // 🔧 TODAY 標記現在由 addTodayMarkerIfNeeded() 統一處理
+    // 今日標記在結果畫面繪製
     
     // 隱藏版權信息
     mainInteractiveMap.attributionControl.setPrefix('');
@@ -2408,8 +2422,7 @@ function initMainInteractiveMap(lat, lon, city, country) {
         }
     }, 100);
     
-    // 立即載入並繪製軌跡線
-    loadAndDrawTrajectory();
+    void showHistoryOverview();
 }
 
 async function fetchNotionRecords(params = {}) {
@@ -2645,349 +2658,182 @@ window.checkTrajectory = function() {
 
 // ... existing code ...
 
-    // 載入歷史軌跡
-    async function loadHistoryTrajectory() {
-        console.log('🔄 loadHistoryTrajectory 函數被調用');
-        const effectiveUser = getConfiguredUserName();
-        if (!effectiveUser) {
-            console.warn('⏸️ 使用者名稱尚未取得，跳過歷史軌跡查詢');
-            return;
+    async function fetchAwakeningHistory() {
+        const user = getConfiguredUserName().trim().toLowerCase();
+        if (awakeningHistory?.user === user && Date.now() < awakeningHistory.expiresAt) {
+            return awakeningHistory.records;
         }
+        if (awakeningHistoryRequest?.user === user) return awakeningHistoryRequest.pending;
+
+        const pending = (async () => {
+            const response = await fetch('/api/result-awakenings', {signal: AbortSignal.timeout(8000)});
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const payload = await response.json();
+            if (!Array.isArray(payload)) throw new Error('無效的甦醒紀錄');
+            const records = payload.filter(record => record.userName?.trim().toLowerCase() === user);
+            awakeningHistory = {user, records, expiresAt: Date.now() + 30_000};
+            return records;
+        })();
+        awakeningHistoryRequest = {user, pending};
+        try {
+            return await pending;
+        } finally {
+            if (awakeningHistoryRequest?.pending === pending) awakeningHistoryRequest = null;
+        }
+    }
+
+    function getOverviewPoints(records, before = Infinity) {
+        return records.map(record => ({
+            lat: record.latitude,
+            lng: record.longitude,
+            time: Date.parse(record.wakePressedAt || record.recordedAtDate || record.recordedAt),
+        })).filter(point => Number.isFinite(point.lat) && Number.isFinite(point.lng) && point.time < before)
+            .sort((a, b) => a.time - b.time);
+    }
+
+    function getOverviewSegments(points) {
+        const segments = [];
+        for (let index = 1; index < points.length; index += 1) {
+            const from = points[index - 1];
+            const to = points[index];
+            const delta = to.lng - from.lng;
+            if (Math.abs(delta) <= 180) {
+                segments.push([[from.lat, from.lng], [to.lat, to.lng]]);
+                continue;
+            }
+
+            const edge = delta > 0 ? -180 : 180;
+            const wrappedLongitude = to.lng + 2 * edge;
+            const progress = (edge - from.lng) / (wrappedLongitude - from.lng);
+            const latitude = Number.isFinite(progress) ? from.lat + (to.lat - from.lat) * progress : from.lat;
+            segments.push([[from.lat, from.lng], [latitude, edge]], [[latitude, -edge], [to.lat, to.lng]]);
+        }
+        return segments;
+    }
+
+    async function showHistoryOverview() {
+        const map = mainInteractiveMap;
+        if (!map || !['waiting', 'loading'].includes(currentState)) return;
+        if (historyMarkersLayer) historyMarkersLayer.remove();
+        if (trajectoryLayer) trajectoryLayer.remove();
+        map.closePopup();
+        map.options.zoomSnap = 0.5;
+        map.fitBounds([[-60, -179], [78, 179]], {animate: false, padding: [10, 10]});
+        historyMarkersLayer = L.layerGroup().addTo(map);
+        const layer = historyMarkersLayer;
+        const before = Date.parse(window.currentCityData?.recordedAt || '') || Date.now();
 
         try {
-            console.log('📍 開始載入歷史軌跡，使用者:', effectiveUser);
-            const payload = await fetchNotionRecords({ userName: effectiveUser, limit: 100 });
-            const records = (payload.records || []).map(normalizeNotionRecord);
-            const historyPoints = records
-                .filter(record => Number.isFinite(record.latitude) && Number.isFinite(record.longtitude))
-                .map(record => ({
-                    lat: record.latitude,
-                    lng: record.longtitude,
-                    city: record.city,
-                    country: record.country,
-                    timestamp: new Date(record.recordedAt || Date.now()).getTime(),
-                    date: record.recordedAtDate || '',
-                    recordedAt: record.recordedAt || ''
-                }))
-                .sort((a, b) => a.timestamp - b.timestamp);
-
-            console.log(`📍 載入了 ${historyPoints.length} 個歷史點位`);
-            const dayNumberEl = document.getElementById('dayNumber');
-            if (dayNumberEl) {
-                dayNumberEl.textContent = historyPoints.length + 1;
+            const records = await fetchAwakeningHistory();
+            if (historyMarkersLayer !== layer || !['waiting', 'loading'].includes(currentState)) return;
+            const points = getOverviewPoints(records, before);
+            const segments = getOverviewSegments(points);
+            if (segments.length) {
+                L.polyline(segments, {color: '#166534', weight: 2, opacity: 0.78}).addTo(layer);
             }
-
-            initBaseMapIfNeeded();
-            if (historyPoints.length > 0 && mainInteractiveMap) {
-                displayHistoryTrajectory(historyPoints);
+            for (const point of points) {
+                L.circleMarker([point.lat, point.lng], {
+                    radius: 3, color: '#166534', fillColor: '#00ff00', fillOpacity: 1, weight: 1,
+                }).addTo(layer);
             }
-            addTodayMarkerIfNeeded();
         } catch (error) {
-            console.error('📍 載入歷史軌跡失敗:', error);
+            console.warn('無法載入歷史軌跡', error);
         }
     }
 
-    // 🔧 統一的基礎地圖初始化 - 修復版本
-    function initBaseMapIfNeeded() {
-        console.log('🗺️ initBaseMapIfNeeded 被調用');
-        console.log('🗺️ mainInteractiveMap 存在:', !!mainInteractiveMap);
-        
-        const container = document.getElementById('mainMapContainer');
-        const hasValidMapInstance = container && container._leaflet_map && mainInteractiveMap;
-        
-        console.log('🗺️ 地圖綁定檢查:', {
-            容器存在: !!container,
-            容器有地圖實例: !!(container && container._leaflet_map),
-            全域變數存在: !!mainInteractiveMap,
-            綁定正確: hasValidMapInstance && (container._leaflet_map === mainInteractiveMap)
-        });
-        
-        if (!hasValidMapInstance || (container._leaflet_map !== mainInteractiveMap)) {
-            console.log('🔧 地圖實例需要重新綁定');
-            
-            const coordinatesEl = document.getElementById('coordinates');
-            console.log('🗺️ 座標元素:', coordinatesEl ? coordinatesEl.textContent : '未找到');
-            
-            if (coordinatesEl && coordinatesEl.textContent) {
-                const [latStr, lonStr] = coordinatesEl.textContent.split(', ');
-                const lat = parseFloat(latStr);
-                const lon = parseFloat(lonStr);
-                
-                console.log('🗺️ 解析座標:', { lat, lon });
-                
-                if (!isNaN(lat) && !isNaN(lon)) {
-                    // 清理容器並重新創建地圖
-                    container.innerHTML = '';
-                    container.className = 'main-map-background';
-                    
-                    console.log('🗺️ 重新創建地圖實例到容器');
-                    mainInteractiveMap = L.map('mainMapContainer').setView([lat, lon], 3);
-                    window.mainInteractiveMap = mainInteractiveMap;
-                    
-                    // 添加地圖瓦片
-                    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-                        attribution: '© OpenStreetMap contributors'
-                    }).addTo(mainInteractiveMap);
-                    
-                    console.log('✅ 地圖實例已正確綁定到容器');
-                } else {
-                    console.log('❌ 座標解析失敗');
-                }
-            } else {
-                console.log('❌ 座標元素不存在或為空');
-            }
-        } else {
-            console.log('✅ 地圖綁定正確，跳過重新初始化');
-        }
-    }
-    
-    // 🔧 統一的今日標記添加
-    function addTodayMarkerIfNeeded() {
-        const coordinatesEl = document.getElementById('coordinates');
-        const cityNameEl = document.getElementById('cityName');
-        const countryNameEl = document.getElementById('countryName');
-        
-        if (coordinatesEl && coordinatesEl.textContent && mainInteractiveMap) {
-            const [latStr, lonStr] = coordinatesEl.textContent.split(', ');
-            const lat = parseFloat(latStr);
-            const lon = parseFloat(lonStr);
-            const city = cityNameEl ? cityNameEl.textContent : '今日位置';
-            const country = countryNameEl ? countryNameEl.textContent : '';
-            
-            if (!isNaN(lat) && !isNaN(lon)) {
-                console.log('🗺️ 添加今日標記:', lat, lon, city, country);
-                
-                // 今日標記：紅色，半透明60%
-                const marker = L.circleMarker([lat, lon], {
-                    color: '#E63946',
-                    fillColor: '#E63946', 
-                    fillOpacity: 0.6,
-                    radius: 10,
-                    weight: 2,
-                    className: 'today-marker'
-                }).addTo(mainInteractiveMap);
-                
-                marker.bindPopup(`
-                    <div style="text-align: center; min-width: 150px;">
-                        <h4 style="margin: 5px 0; color: #FF4444;">🌅 TODAY</h4>
-                        <p style="margin: 3px 0;"><strong>${city}</strong></p>
-                        <p style="margin: 3px 0; color: #666;">${country}</p>
-                        <small style="color: #999;">${lat.toFixed(4)}°, ${lon.toFixed(4)}°</small>
-                    </div>
-                `);
-            }
-        }
+    function getPreviousAwakening(records, current) {
+        const timestamp = record => Date.parse(record.wakePressedAt || record.recordedAtDate || record.recordedAt);
+        const currentTime = timestamp(current);
+        return records.filter(record =>
+            (!current.id || record.id !== current.id)
+            && Number.isFinite(record.latitude)
+            && Number.isFinite(record.longitude)
+            && timestamp(record) < currentTime
+        ).sort((a, b) => timestamp(b) - timestamp(a))[0];
     }
 
-    // 顯示歷史軌跡 - 使用成功的手動邏輯
-    function displayHistoryTrajectory(historyPoints) {
-        console.log(`🔄 displayHistoryTrajectory 被調用，點數: ${historyPoints.length}`);
-        console.log(`🔍 地圖狀態: ${!!mainInteractiveMap}`);
-        
-        if (!mainInteractiveMap) {
-            console.log('❌ displayHistoryTrajectory: 地圖不存在');
-            return;
-        }
+    async function showAwakeningMap(current, greeting) {
+        if (!Number.isFinite(current?.latitude) || !Number.isFinite(current?.longitude)) return;
+        if (!mainInteractiveMap) initMainInteractiveMap();
+        const map = mainInteractiveMap;
+        if (!map) return;
+        map.options.zoomSnap = 0.5;
 
-        // 清除之前的歷史圖層
-        if (historyMarkersLayer) {
-            mainInteractiveMap.removeLayer(historyMarkersLayer);
-        }
-        if (trajectoryLayer) {
-            mainInteractiveMap.removeLayer(trajectoryLayer);
-        }
+        const actual = L.latLng(current.latitude, current.longitude);
+        const onSameWorld = (lat, lng) => L.latLng(lat,
+            actual.lng + ((((lng - actual.lng + 180) % 360) + 360) % 360) - 180);
+        const panel = document.querySelector('#resultState .result-info-panel');
+        const mapRect = map.getContainer().getBoundingClientRect();
+        const reserved = Number.isFinite(current.wakeTargetLatitude) && Number.isFinite(current.wakeTargetLongitude)
+            ? onSameWorld(current.wakeTargetLatitude, current.wakeTargetLongitude) : null;
+        const distance = document.getElementById('reservationDistance');
+        const distanceKm = Number.isFinite(current.wakeDistanceKm) ? current.wakeDistanceKm
+            : reserved ? map.distance(actual, reserved) / 1000 : null;
+        distance.hidden = distanceKm === null;
+        distance.textContent = distanceKm === null ? '' : [
+            '預約距離', current.wakeTargetCityZh || current.wakeTargetCity,
+            distanceKm.toLocaleString('zh-TW', {maximumFractionDigits: 1}) + ' km',
+        ].filter(Boolean).join(' · ');
 
-        // 創建新的圖層群組 - 使用成功的邏輯
-        try {
-            historyMarkersLayer = L.layerGroup().addTo(mainInteractiveMap);
-            window.historyMarkersLayer = historyMarkersLayer;
-            console.log('🗺️ 創建歷史標記圖層群組:', historyMarkersLayer);
-            console.log('🔍 圖層是否成功添加到地圖:', mainInteractiveMap.hasLayer(historyMarkersLayer));
-            console.log('🔍 全域變數是否同步:', !!window.historyMarkersLayer);
-        } catch (error) {
-            console.error('❌ 創建軌跡圖層失敗:', error);
-            return;
-        }
+        if (historyMarkersLayer) historyMarkersLayer.remove();
+        if (trajectoryLayer) trajectoryLayer.remove();
+        historyMarkersLayer = L.layerGroup().addTo(map);
+        const layer = historyMarkersLayer;
 
-        // 按時間排序歷史點位
-        historyPoints.sort((a, b) => a.timestamp - b.timestamp);
-
-        // 添加歷史點位標記 - 根據距離調整透明度
-        historyPoints.forEach((point, index) => {
-            const dayNumber = index + 1;
-            
-            // 計算透明度：越遠的點越透明，最近的點保持較高透明度
-            const distanceFromLatest = historyPoints.length - index;
-            const opacity = Math.max(0.1, Math.min(0.8, 1 - (distanceFromLatest - 1) * 0.1));
-            
-            const marker = L.circleMarker([point.lat, point.lng], {
-                color: '#3498db',
-                fillColor: '#3498db', 
-                fillOpacity: opacity,
-                radius: 6,
-                weight: 1,
-                className: 'history-marker'
-            });
-            
-            console.log(`🗺️ 創建歷史標記 ${dayNumber}: 座標 [${point.lat}, ${point.lng}]`);
-
-            // 簡潔的彈出窗內容
-            const popupContent = `
-                <div style="text-align: center; min-width: 150px;">
-                    <h4 style="margin: 5px 0; color: #3498db;">Day ${dayNumber}</h4>
-                    <p style="margin: 3px 0;"><strong>${point.city || '未知城市'}</strong></p>
-                    <p style="margin: 3px 0; color: #666;">${point.country || '未知國家'}</p>
-                    <small style="color: #999;">${point.date || ''}</small>
-                </div>
-            `;
-            marker.bindPopup(popupContent);
-
-            // 直接添加到地圖和圖層
-            marker.addTo(historyMarkersLayer);
-            console.log(`✅ 歷史標記 ${dayNumber} 已添加`);
-        });
-
-        // 添加軌跡線 - 分段處理
-        if (historyPoints.length > 1) {
-            const latlngs = historyPoints.map(point => [point.lat, point.lng]);
-            
-            // 歷史軌跡線（灰色虛線）
-            const historyLine = L.polyline(latlngs, {
-                color: '#999999',
-                weight: 2,
-                opacity: 0.6,
-                dashArray: '5, 5',
-                lineCap: 'round',
-                className: 'trajectory-line'
-            });
-            historyLine.addTo(historyMarkersLayer);
-            console.log('✅ 歷史軌跡線已添加（灰色虛線）');
-        }
-
-        // 添加最後一段到今日位置的紅色線條
-        const coordinatesEl = document.getElementById('coordinates');
-        if (coordinatesEl && coordinatesEl.textContent) {
-            const [latStr, lonStr] = coordinatesEl.textContent.split(', ');
-            const lat = parseFloat(latStr);
-            const lon = parseFloat(lonStr);
-            
-            if (!isNaN(lat) && !isNaN(lon)) {
-                // 如果有歷史點，添加從最後一個歷史點到今日位置的紅色實線
-                if (historyPoints.length > 0) {
-                    const lastHistoryPoint = historyPoints[historyPoints.length - 1];
-                    const finalLine = L.polyline([
-                        [lastHistoryPoint.lat, lastHistoryPoint.lng],
-                        [lat, lon]
-                    ], {
-                        color: '#E63946',
-                        weight: 3,
-                        opacity: 0.8,
-                        lineCap: 'round',
-                        className: 'trajectory-line current'
-                    });
-                    finalLine.addTo(historyMarkersLayer);
-                    console.log('✅ 最後一段紅色軌跡線已添加');
-                }
-                
-                // 今日標記：紅色，半透明60%
-                const todayMarker = L.circleMarker([lat, lon], {
-                    color: '#E63946',
-                    fillColor: '#E63946', 
-                    fillOpacity: 0.6,
-                    radius: 10,
-                    weight: 2,
-                    className: 'today-marker'
+        function centerOnToday(points) {
+            const size = map.getSize();
+            const left = panel ? Math.max(0, panel.getBoundingClientRect().right - mapRect.left) : 0;
+            const room = Math.max(0, (size.x - left) / 2 - 22);
+            const minimumResultZoom = Math.max(6.5, map.getMinZoom());
+            let zoom = Math.max(7, minimumResultZoom);
+            while (zoom > minimumResultZoom) {
+                const center = map.project(actual, zoom);
+                const fits = points.every(point => {
+                    const offset = map.project(point, zoom).subtract(center);
+                    return Math.abs(offset.x) <= room && Math.abs(offset.y) <= size.y / 2 - 22;
                 });
-                
-                todayMarker.bindPopup('🌅 TODAY');
-                todayMarker.addTo(historyMarkersLayer);
-                console.log(`🌅 今日標記已添加: [${lat}, ${lon}]`);
+                if (fits) break;
+                zoom -= 0.5;
             }
+            const center = map.project(actual, zoom).subtract(L.point(left / 2, 0));
+            map.setView(map.unproject(center, zoom), zoom, {animate: false});
         }
 
-        console.log(`🗺️ 已添加 ${historyPoints.length} 個標記到地圖`);
-        console.log('🔍 最終圖層檢查:', {
-            圖層存在: !!historyMarkersLayer,
-            標記數量: historyMarkersLayer ? historyMarkersLayer.getLayers().length : 0,
-            全域變數: !!window.historyMarkersLayer
-        });
-
-        // 🔧 強制地圖重新計算和重繪
-        if (mainInteractiveMap && mainInteractiveMap.invalidateSize) {
-            setTimeout(() => {
-                mainInteractiveMap.invalidateSize();
-                console.log('🗺️ 地圖重新計算完成');
-                
-                // 🔧 確保圖層仍然存在
-                if (window.historyMarkersLayer && window.historyMarkersLayer.getLayers().length > 0) {
-                    console.log('✅ 軌跡顯示成功確認');
-                } else {
-                    console.log('⚠️ 軌跡可能顯示失敗，請檢查');
-                }
-            }, 100);
+        if (reserved) {
+            L.polyline([actual, reserved], {color: '#464646', weight: 2, dashArray: '5 5'}).addTo(layer);
+            const label = document.createElement('span');
+            label.textContent = '預約地點' + (distance.textContent ? ' · ' + distance.textContent : '');
+            L.circleMarker(reserved, {radius: 6, color: '#222', fillColor: '#fff', fillOpacity: 1})
+                .addTo(layer).bindTooltip(label);
         }
 
-        // 如果有多個點，創建軌跡線 - 學習 index.html 的多段線實現
-        if (historyPoints.length > 1) {
-            const latlngs = historyPoints.map(point => [point.lat, point.lng]);
-            
-            // 創建軌跡線圖層組
-            trajectoryLayer = L.layerGroup().addTo(mainInteractiveMap);
-            
-            // 創建歷史軌跡線（除了最後一段）
-            if (latlngs.length > 2) {
-                const oldLatlngs = latlngs.slice(0, -1);
-                const oldTrajectoryLine = L.polyline(oldLatlngs, {
-                    color: '#999999',
-                    weight: 2,
-                    opacity: 0.6,
-                    dashArray: '5, 5' // 虛線效果，表示歷史軌跡
-                }).addTo(trajectoryLayer);
-            }
-            
-            // 創建最新軌跡線（最後一段）- 突出顯示
-            if (latlngs.length >= 2) {
-                const lastTwoPoints = latlngs.slice(-2);
-                const currentTrajectoryLine = L.polyline(lastTwoPoints, {
-                    color: '#FF4B4B', // 紅色表示最新軌跡
-                    weight: 3,
-                    opacity: 0.8
-                }).addTo(trajectoryLayer);
-            }
-
-            // 🔧 修復：使用今日位置（而非歷史最新點）加上偏移，保持與initMainInteractiveMap一致
-            // 獲取今日位置信息
-            const cityNameEl = document.getElementById('cityName');
-            const coordinatesEl = document.getElementById('coordinates');
-            
-            if (coordinatesEl && coordinatesEl.textContent) {
-                // 從座標顯示元素獲取今日位置
-                const coordText = coordinatesEl.textContent;
-                const [latStr, lonStr] = coordText.split(', ');
-                const todayLat = parseFloat(latStr);
-                const todayLon = parseFloat(lonStr);
-                
-                if (!isNaN(todayLat) && !isNaN(todayLon)) {
-                    mainInteractiveMap.setView([todayLat, todayLon - 3], 3);
-                    console.log('🗺️ 使用今日位置偏移而非歷史點:', todayLat, todayLon - 3);
-                } else {
-                    console.log('⚠️ 無法解析今日座標，使用歷史點位置');
-                    if (historyPoints.length > 0) {
-                        const latestPoint = historyPoints[historyPoints.length - 1];
-                        mainInteractiveMap.setView([latestPoint.lat, latestPoint.lng - 3], 3);
-                    }
-                }
-            } else if (historyPoints.length > 0) {
-                // 備用方案：使用歷史最新點
-                const latestPoint = historyPoints[historyPoints.length - 1];
-                mainInteractiveMap.setView([latestPoint.lat, latestPoint.lng - 3], 3);
-                console.log('🗺️ 備用方案：使用歷史點偏移:', latestPoint.lat, latestPoint.lng - 3);
-            }
-            // 移除原本的 fitBounds 調用，因為它會覆蓋偏移設定
-            // mainInteractiveMap.fitBounds(group.getBounds().pad(0.1));
+        const today = L.circleMarker(actual, {radius: 8, color: '#111', fillColor: '#00ff00', fillOpacity: 1})
+            .addTo(layer);
+        centerOnToday(reserved ? [reserved] : []);
+        if (typeof greeting === 'string' && greeting.trim()) {
+            const bubble = document.createElement('span');
+            bubble.textContent = greeting.trim();
+            today.bindPopup(bubble, {className: 'awakening-greeting', autoPan: false, offset: [0, -9]})
+                .openPopup();
         }
 
-        console.log('📍 歷史軌跡顯示完成');
+        try {
+            const records = await fetchAwakeningHistory();
+            if (window.currentCityData !== current || historyMarkersLayer !== layer || currentState !== 'result') return;
+            const previous = getPreviousAwakening(records, current);
+            if (previous) {
+                const point = onSameWorld(previous.latitude, previous.longitude);
+                L.polyline([point, actual], {color: '#166534', weight: 3}).addTo(layer);
+                const label = document.createElement('span');
+                label.textContent = '上次甦醒 · ' + (previous.city_zh || previous.city);
+                L.circleMarker(point, {radius: 5, color: '#166534', fillOpacity: 1})
+                    .addTo(layer).bindTooltip(label);
+                centerOnToday(reserved ? [point, reserved] : [point]);
+                if (today.getPopup()) today.openPopup();
+            }
+        } catch (error) {
+            console.warn('無法載入上次甦醒路線', error);
+        }
     }
 
 // 移除遺留的不完整程式碼，這些功能已經在其他地方實現

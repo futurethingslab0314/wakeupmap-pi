@@ -15,6 +15,10 @@
   ],
   "rewrites": [
     {
+      "source": "/api/result-awakenings",
+      "destination": "https://wakeupmap-globalversion.vercel.app/api/notion-data"
+    },
+    {
       "source": "/api/shared-awakening",
       "destination": "https://wakeupmap-globalversion.vercel.app/api/wakeuphere"
     },
