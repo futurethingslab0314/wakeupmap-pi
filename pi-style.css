@@ -1923,12 +1923,14 @@ body {
     border: var(--global-frame);
     border-top: 4px solid var(--global-accent);
     border-radius: 0 !important;
-    padding: 18px 20px !important;
+    padding: 12px 15px !important;
+    overflow: hidden !important;
     box-shadow: 4px 4px 0 rgb(0 0 0 / .10) !important;
 }
 
 #resultState .city-name {
-    font: 700 35px / 1.05 var(--global-sans) !important;
+    font: 700 27px / 1.12 var(--global-sans) !important;
+    margin: 0 0 5px !important;
     letter-spacing: -.045em !important;
     overflow-wrap: anywhere;
 }
@@ -1946,6 +1948,45 @@ body {
 #resultState .country-name {
     flex-shrink: 1 !important;
     overflow-wrap: anywhere;
+}
+
+#resultState :is(.date-info, .greeting-info, .location-info, .country-info) {
+    margin-bottom: 5px !important;
+}
+
+#resultState .local-greeting {
+    line-height: 1.4 !important;
+    overflow-wrap: anywhere;
+}
+
+#resultState .country-info {
+    display: flex !important;
+    gap: 6px !important;
+}
+
+#resultState .country-flag {
+    width: 22px !important;
+    height: 16px !important;
+    object-fit: cover;
+    box-shadow: none;
+}
+
+#resultState .coordinates-info {
+    margin-top: 5px !important;
+    padding-top: 4px !important;
+}
+
+#resultState .story-container {
+    margin-top: 9px !important;
+    padding: 8px 0 0 !important;
+}
+
+#resultState .story-text {
+    font-size: var(--pi-story-size, 16px) !important;
+    line-height: var(--pi-story-leading, 1.55) !important;
+    font-weight: 500;
+    min-height: 0 !important;
+    overflow-wrap: anywhere !important;
 }
 
 #resultState .coordinates-text,
@@ -1969,7 +2010,7 @@ body {
     color: var(--global-ink);
     border-left: 3px solid var(--global-accent);
     padding-left: 8px;
-    margin-top: 12px;
+    margin-top: 7px;
 }
 
 #resultState .reservation-distance[hidden] {

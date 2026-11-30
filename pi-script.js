@@ -1956,6 +1956,32 @@ function updateResultData(data) {
     }
 
     // 開始語音播放時的打字機效果 - 增強版本
+    function fitResultStory(text) {
+        const panel = document.querySelector('#resultState.active .result-info-panel');
+        const story = panel?.querySelector('#storyText');
+        if (!story || !panel.clientHeight) return;
+
+        const visibleText = story.textContent;
+        if (typeof text === 'string') story.textContent = text;
+        story.style.removeProperty('--pi-story-size');
+        story.style.removeProperty('--pi-story-leading');
+
+        if (panel.scrollHeight > panel.clientHeight) {
+            story.style.setProperty('--pi-story-leading', '1.4');
+            let low = 1;
+            let high = 16;
+            while (low < high) {
+                const size = Math.ceil((low + high) / 2);
+                story.style.setProperty('--pi-story-size', size + 'px');
+                if (panel.scrollHeight <= panel.clientHeight) low = size;
+                else high = size - 1;
+            }
+            story.style.setProperty('--pi-story-size', low + 'px');
+        }
+
+        if (typeof text === 'string') story.textContent = visibleText;
+    }
+
     function startStoryTypewriter(storyText) {
         console.log('🎬 startStoryTypewriter 被調用，故事內容:', storyText);
         
@@ -1979,6 +2005,7 @@ function updateResultData(data) {
         
         // 儲存當前故事文字
         currentStoryText = storyText;
+        fitResultStory(storyText);
         
         // 使用固定的打字速度，讓效果更明顯
         const typeSpeed = 80; // 較快的打字速度
@@ -2679,6 +2706,7 @@ window.checkTrajectory = function() {
             '預約距離', current.wakeTargetCityZh || current.wakeTargetCity,
             distanceKm.toLocaleString('zh-TW', {maximumFractionDigits: 1}) + ' km',
         ].filter(Boolean).join(' · ');
+        fitResultStory(window.voiceStoryContent);
 
         if (historyMarkersLayer) historyMarkersLayer.remove();
         if (trajectoryLayer) trajectoryLayer.remove();
