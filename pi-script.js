@@ -725,47 +725,59 @@ function updateConnectionStatus(connected) {
         throw new Error('旅程事件尚未準備完成');
     }
 
-    function showJourneyEvent(journey) {
-        const event = journey.event || journey.events.at(-1);
-        if (!event) return;
-        lastJourneyEventId = event.id;
+    let lastJourneyPressCount = 0;
+    let selectedJourneyEventId;
+
+    function showJourneyEvent(journey, focus = true) {
+        const latest = journey.event || journey.events.at(-1);
+        if (!latest) return;
+        lastJourneyEventId = latest.id;
+        lastJourneyPressCount = (journey.presses || []).length;
+        const event = focus ? latest : journey.events.find(item => item.id === selectedJourneyEventId) || latest;
         setState('result');
-        window.voiceStoryContent = event.story;
-        const byId = id => document.getElementById(id);
-        byId('cityName').textContent = journey.record.city_zh || journey.record.city;
-        byId('countryName').textContent = journey.record.country_zh || journey.record.country;
-        byId('localGreeting').textContent = event.place;
-        byId('coordinates').textContent = event.point.map(value => value.toFixed(4)).join(', ');
-        byId('wakeupDate').textContent = new Date(event.pressedAt).toLocaleDateString('zh-TW');
-        byId('journeyLocalTime').textContent = '當地時間 ' + event.localTime;
-        byId('journeyLocalTime').hidden = false;
-        byId('reservationDistance').hidden = true;
-        updateCountryFlag(byId('countryFlag'), journey.record.country);
-        stopTypeWriterEffect();
-        const story = byId('storyText');
-        story.textContent = event.story;
-        fitResultStory(event.story);
+
+        function renderStory(selected) {
+            selectedJourneyEventId = selected.id;
+            window.voiceStoryContent = selected.story;
+            const byId = id => document.getElementById(id);
+            byId('cityName').textContent = journey.record.city_zh || journey.record.city;
+            byId('countryName').textContent = journey.record.country_zh || journey.record.country;
+            byId('localGreeting').textContent = selected.place;
+            byId('coordinates').textContent = selected.point.map(value => value.toFixed(4)).join(', ');
+            byId('wakeupDate').textContent = new Date(selected.pressedAt).toLocaleDateString('zh-TW');
+            byId('journeyLocalTime').textContent = '當地時間 ' + selected.localTime;
+            byId('journeyLocalTime').hidden = false;
+            byId('reservationDistance').hidden = true;
+            updateCountryFlag(byId('countryFlag'), journey.record.country);
+            stopTypeWriterEffect();
+            byId('storyText').textContent = selected.story;
+            fitResultStory(selected.story);
+        }
+
+        renderStory(event);
         if (!mainInteractiveMap) initMainInteractiveMap();
         const map = mainInteractiveMap;
         if (!map) return;
         if (historyMarkersLayer) historyMarkersLayer.remove();
         if (trajectoryLayer) trajectoryLayer.remove();
         historyMarkersLayer = L.layerGroup().addTo(map);
-        for (const stop of journey.events) {
-            if (stop.route.length > 1) L.polyline(stop.route,{color:'#166534',weight:3}).addTo(historyMarkersLayer);
-            const current = event.id === stop.id;
-            const label = document.createElement('span');
-            label.textContent = current ? event.title : stop.place;
-            const marker = L.circleMarker(stop.point,{radius:current?8:4,color:'#141514',weight:2,
-                fillColor:current?'#00ff00':'#278357',fillOpacity:1}).addTo(historyMarkersLayer)
-                .bindPopup(label,{className:'awakening-greeting',autoPan:false,offset:[0,-6]});
-            if (!current) continue;
+        if (focus) {
             const width = document.querySelector('#resultState .result-info-panel')?.offsetWidth || 0;
             const zoom = 15;
-            const center = map.project(stop.point,zoom).subtract(L.point(width/2,0));
-            map.setView(map.unproject(center,zoom),zoom,{animate:false});
-            marker.openPopup();
+            const center = map.project(event.point, zoom).subtract(L.point(width / 2, 0));
+            map.setView(map.unproject(center, zoom), zoom, {animate: false});
         }
+        window.drawJourneyNodes(map, historyMarkersLayer, journey.events, journey.presses || [], {
+            activeId: event.id,
+            openActive: focus,
+            autoPan: false,
+            popupClass: 'awakening-greeting',
+            groupLabel: count => `展開 ${count} 個偷看節點`,
+            onSelect: id => {
+                const selected = journey.events.find(item => item.id === id);
+                if (selected) renderStory(selected);
+            },
+        });
     }
 
     async function syncJourneyEvent() {
@@ -773,7 +785,11 @@ function updateConnectionStatus(connected) {
         try {
             const journey = await requestJourney('read');
             const event = journey.events.at(-1);
-            if (event && event.id !== lastJourneyEventId && currentState !== 'loading') showJourneyEvent(journey);
+            if (!event || currentState === 'loading') return;
+            if (event.id !== lastJourneyEventId) showJourneyEvent(journey);
+            else if (currentState === 'result' && (journey.presses || []).length !== lastJourneyPressCount) {
+                showJourneyEvent(journey, false);
+            }
         } catch (error) {
             console.warn('無法同步旅程', error);
         }
