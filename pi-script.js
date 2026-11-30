@@ -429,7 +429,7 @@ function updateConnectionStatus(connected) {
     }
 
     // 新增：狀態管理函數
-    function setState(newState, message = '') {
+    function setState(newState, message = '', showWorld = true) {
         console.log(`🔄 狀態切換: ${currentState} -> ${newState}`);
         
         try {
@@ -525,7 +525,7 @@ function updateConnectionStatus(connected) {
                     console.warn(`⚠️ 未知的狀態: ${newState}`);
             }
 
-            if (newState === 'waiting' || newState === 'loading') {
+            if (newState === 'waiting' || (newState === 'loading' && showWorld)) {
                 void showHistoryOverview();
             }
             console.log(`✅ 狀態切換完成: ${newState}`);
@@ -728,7 +728,85 @@ function updateConnectionStatus(connected) {
     let lastJourneyPressCount = 0;
     let selectedJourneyEventId;
 
-    function showJourneyEvent(journey, focus = true) {
+    function beginJourneyLoading(journey) {
+        const loading = document.getElementById('loadingState');
+        loading?.classList.add('journey-loading');
+        if (!mainInteractiveMap) initMainInteractiveMap();
+        const map = mainInteractiveMap;
+        if (!map) return () => loading?.classList.remove('journey-loading');
+
+        if (historyMarkersLayer) historyMarkersLayer.remove();
+        if (trajectoryLayer) trajectoryLayer.remove();
+        map.closePopup();
+        const latest = journey.events.at(-1);
+        const point = latest?.point || [journey.record.latitude, journey.record.longitude];
+        const route = latest?.route || [];
+        historyMarkersLayer = L.layerGroup().addTo(map);
+        for (const event of journey.events) {
+            if (event.route.length > 1) {
+                L.polyline(event.route, {color: '#17623d', weight: 3, opacity: 0.65}).addTo(historyMarkersLayer);
+            }
+            L.circleMarker(event.point, {radius: 4, color: '#17623d', fillOpacity: 0.6, weight: 1})
+                .addTo(historyMarkersLayer);
+        }
+
+        const path = route.map(coordinates => L.latLng(coordinates));
+        if (path.length > 1) {
+            const destination = L.latLng(point);
+            if (!path[path.length - 1].equals(destination)) path.push(destination);
+            map.fitBounds(L.latLngBounds(path), {maxZoom: 15, padding: [50, 62], animate: false});
+        } else {
+            map.setView(point, 15, {animate: false});
+        }
+
+        const overlay = L.layerGroup().addTo(map);
+        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const dot = L.circleMarker(reducedMotion ? point : path[0] || point, {
+            radius: 6, color: '#175937', fillColor: '#00ff00', fillOpacity: 1, weight: 2, interactive: false,
+        }).addTo(overlay);
+        dot.bringToFront();
+        const distances = [0];
+        for (let index = 1; index < path.length; index++) {
+            distances.push(distances[index - 1] + path[index - 1].distanceTo(path[index]));
+        }
+        const length = distances[distances.length - 1];
+        const travelTime = length > 0 ? 2600 : 0;
+        const start = performance.now();
+        let segment = 1;
+        let frame;
+        let lastFrame = 0;
+        let settled = false;
+
+        function animateDot(now) {
+            frame = requestAnimationFrame(animateDot);
+            if (now - lastFrame < 32) return;
+            lastFrame = now;
+            const elapsed = now - start;
+            if (elapsed < travelTime) {
+                const traveled = length * elapsed / travelTime;
+                while (segment < distances.length - 1 && distances[segment] <= traveled) segment++;
+                const from = path[segment - 1];
+                const to = path[segment];
+                const fraction = (traveled - distances[segment - 1]) / (distances[segment] - distances[segment - 1]);
+                dot.setLatLng([from.lat + (to.lat - from.lat) * fraction, from.lng + (to.lng - from.lng) * fraction]);
+                return;
+            }
+            if (!settled) {
+                dot.setLatLng(point);
+                settled = true;
+            }
+            dot.setRadius(6 + 2 * (1 - Math.cos((elapsed - travelTime) * Math.PI / 850)));
+        }
+
+        if (!reducedMotion) frame = requestAnimationFrame(animateDot);
+        return () => {
+            if (frame !== undefined) cancelAnimationFrame(frame);
+            overlay.remove();
+            loading?.classList.remove('journey-loading');
+        };
+    }
+
+    function showJourneyEvent(journey, focus = true, reveal = false) {
         const latest = journey.event || journey.events.at(-1);
         if (!latest) return;
         lastJourneyEventId = latest.id;
@@ -770,6 +848,7 @@ function updateConnectionStatus(connected) {
         window.drawJourneyNodes(map, historyMarkersLayer, journey.events, journey.presses || [], {
             activeId: event.id,
             openActive: focus,
+            revealActive: reveal,
             autoPan: false,
             ordered: true,
             centerForPoint,
@@ -845,10 +924,10 @@ function updateConnectionStatus(connected) {
         // 標記這是完整版本
         startTheDay.isFullVersion = true;
         
+        let stopJourneyLoading;
         try {
             console.log('🎯 準備設定載入狀態...');
-            // 設定載入狀態
-            setState('loading');
+            setState('loading', '', false);
             console.log('✅ 載入狀態已設定');
 
             if (findCityButton) {
@@ -860,11 +939,15 @@ function updateConnectionStatus(connected) {
 
             const known = await requestJourney('read');
             if (known.record) {
+                stopJourneyLoading = beginJourneyLoading(known);
                 const journey = await peekJourney();
-                showJourneyEvent(journey);
+                stopJourneyLoading();
+                stopJourneyLoading = undefined;
+                showJourneyEvent(journey, true, true);
                 window.debugStartTheDay = 'JOURNEY_READY';
                 return;
             }
+            void showHistoryOverview();
             lastJourneyEventId = null;
             const localTime = document.getElementById('journeyLocalTime');
             if (localTime) localTime.hidden = true;
@@ -904,6 +987,7 @@ function updateConnectionStatus(connected) {
                 updateConnectionStatus(true);
             }, 10000);
         } finally {
+            stopJourneyLoading?.();
             if (findCityButton) {
                 findCityButton.disabled = false;
                 findCityButton.textContent = '開始這一天';

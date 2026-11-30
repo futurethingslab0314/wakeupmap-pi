@@ -27,7 +27,7 @@ window.drawJourneyNodes = function (map, layers, events, presses, options = {}) 
             className: '',
             iconSize: [size, size],
             iconAnchor: [size / 2, size / 2],
-            html: '<span style="box-sizing:border-box;display:grid;place-items:center;width:100%;height:100%;border:2px solid #171717;border-radius:50%;background:' +
+            html: '<span class="' + (options.revealActive && active ? 'journey-node-reveal' : '') + '" style="box-sizing:border-box;display:grid;place-items:center;width:100%;height:100%;border:2px solid #171717;border-radius:50%;background:' +
                 (active ? '#00ff00' : '#fff') + ';color:#171717;font:700 13px system-ui">' +
                 (count || sequence || '•') + '</span>'
         });
