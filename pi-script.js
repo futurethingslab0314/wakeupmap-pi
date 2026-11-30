@@ -1,3 +1,38 @@
+const flagRegionNames = new Map();
+const normalizeFlagCountry = value => String(value || '').trim().normalize('NFKC').toLowerCase();
+
+function flagCountryCode(country, fallback) {
+    if (!flagRegionNames.size) {
+        const english = new Intl.DisplayNames(['en'], {type: 'region', fallback: 'none'});
+        const chinese = new Intl.DisplayNames(['zh-TW'], {type: 'region', fallback: 'none'});
+        for (let first = 65; first <= 90; first++) {
+            for (let second = 65; second <= 90; second++) {
+                const code = String.fromCharCode(first, second);
+                if (code === 'ZZ' || !english.of(code)) continue;
+                for (const name of [code, english.of(code), chinese.of(code)]) {
+                    if (name) flagRegionNames.set(normalizeFlagCountry(name), code);
+                }
+            }
+        }
+    }
+    const name = normalizeFlagCountry(country);
+    return flagRegionNames.get(name) || (!name ? flagRegionNames.get(normalizeFlagCountry(fallback)) : undefined);
+}
+
+function updateCountryFlag(image, country, fallback) {
+    if (!image) return;
+    const code = flagCountryCode(country, fallback);
+    image.style.display = code ? 'block' : 'none';
+    if (!code) {
+        image.removeAttribute('src');
+        return;
+    }
+    image.alt = country || code;
+    image.onerror = () => { image.style.display = 'none'; };
+    const source = `https://flagcdn.com/96x72/${code.toLowerCase()}.png`;
+    if (image.getAttribute('src') !== source) image.src = source;
+}
+
 // Raspberry Pi 專用甦醒地圖腳本
 // 簡化版本，專為 800x480 螢幕和固定使用者 "future" 設計
 
@@ -70,10 +105,7 @@ function updateResultData(data) {
     if (countryNameEl && data.country) {
         countryNameEl.textContent = data.country;
     }
-    if (countryFlagEl && data.flag) {
-        countryFlagEl.src = data.flag;
-        countryFlagEl.alt = `${data.country} Flag`;
-    }
+    updateCountryFlag(countryFlagEl, data.country, data.countryCode);
 
     // 更新座標
     if (data.latitude && data.longitude) {
@@ -708,8 +740,7 @@ function updateConnectionStatus(connected) {
         byId('journeyLocalTime').textContent = '當地時間 ' + event.localTime;
         byId('journeyLocalTime').hidden = false;
         byId('reservationDistance').hidden = true;
-        const flag = byId('countryFlag');
-        if (flag) flag.style.display = 'none';
+        updateCountryFlag(byId('countryFlag'), journey.record.country);
         stopTypeWriterEffect();
         const story = byId('storyText');
         story.textContent = event.story;
@@ -880,12 +911,7 @@ function updateConnectionStatus(connected) {
             }
             
             // 設定國旗
-            if (countryFlagImg && cityData.country_iso_code) {
-                const flagUrl = `https://flagcdn.com/96x72/${cityData.country_iso_code.toLowerCase()}.png`;
-                countryFlagImg.src = flagUrl;
-                countryFlagImg.style.display = 'block';
-                console.log('🏁 國旗載入:', flagUrl);
-            }
+            updateCountryFlag(countryFlagImg, cityData.country, cityData.country_iso_code);
             
             // 獲取並設定故事和問候語
             await generateAndDisplayStoryAndGreeting(cityData);
@@ -1762,10 +1788,7 @@ function updateResultData(data) {
         if (countryNameEl) {
             countryNameEl.textContent = data.country || 'Unknown Country';
         }
-        if (countryFlagEl && data.flag) {
-            countryFlagEl.src = data.flag;
-            countryFlagEl.alt = `${data.country} Flag`;
-        }
+        updateCountryFlag(countryFlagEl, data.country, data.countryCode);
 
         // 更新座標
         if (data.latitude && data.longitude) {
