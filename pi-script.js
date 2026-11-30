@@ -742,10 +742,10 @@ function updateConnectionStatus(connected) {
             const byId = id => document.getElementById(id);
             byId('cityName').textContent = journey.record.city_zh || journey.record.city;
             byId('countryName').textContent = journey.record.country_zh || journey.record.country;
-            byId('localGreeting').textContent = selected.place;
+            byId('localGreeting').textContent = selected.title;
             byId('coordinates').textContent = selected.point.map(value => value.toFixed(4)).join(', ');
             byId('wakeupDate').textContent = new Date(selected.pressedAt).toLocaleDateString('zh-TW');
-            byId('journeyLocalTime').textContent = '當地時間 ' + selected.localTime;
+            byId('journeyLocalTime').textContent = selected.localTime + ' · ' + selected.place;
             byId('journeyLocalTime').hidden = false;
             byId('reservationDistance').hidden = true;
             updateCountryFlag(byId('countryFlag'), journey.record.country);
@@ -761,17 +761,18 @@ function updateConnectionStatus(connected) {
         if (historyMarkersLayer) historyMarkersLayer.remove();
         if (trajectoryLayer) trajectoryLayer.remove();
         historyMarkersLayer = L.layerGroup().addTo(map);
-        if (focus) {
+        function centerForPoint(point, zoom) {
             const width = document.querySelector('#resultState .result-info-panel')?.offsetWidth || 0;
-            const zoom = 15;
-            const center = map.project(event.point, zoom).subtract(L.point(width / 2, 0));
-            map.setView(map.unproject(center, zoom), zoom, {animate: false});
+            const center = map.project(point, zoom).subtract(L.point(width / 2, 0));
+            return map.unproject(center, zoom);
         }
+        if (focus) map.setView(centerForPoint(event.point, 15), 15, {animate: false});
         window.drawJourneyNodes(map, historyMarkersLayer, journey.events, journey.presses || [], {
             activeId: event.id,
             openActive: focus,
             autoPan: false,
-            popupClass: 'awakening-greeting',
+            ordered: true,
+            centerForPoint,
             groupLabel: count => `展開 ${count} 個偷看節點`,
             onSelect: id => {
                 const selected = journey.events.find(item => item.id === id);

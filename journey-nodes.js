@@ -21,14 +21,15 @@ window.drawJourneyNodes = function (map, layers, events, presses, options = {}) 
     let expanded;
     const title = event => event.localTime + ' · ' + event.title;
 
-    function markerAt(position, label, count, active, targetLayer) {
+    function markerAt(position, label, count, active, targetLayer, sequence) {
+        const size = options.ordered && !count ? 26 : 32;
         const icon = L.divIcon({
             className: '',
-            iconSize: [32, 32],
-            iconAnchor: [16, 16],
-            html: '<span style="box-sizing:border-box;display:grid;place-items:center;width:32px;height:32px;border:2px solid #171717;border-radius:50%;background:' +
+            iconSize: [size, size],
+            iconAnchor: [size / 2, size / 2],
+            html: '<span style="box-sizing:border-box;display:grid;place-items:center;width:100%;height:100%;border:2px solid #171717;border-radius:50%;background:' +
                 (active ? '#00ff00' : '#fff') + ';color:#171717;font:700 13px system-ui">' +
-                (count || '•') + '</span>'
+                (count || sequence || '•') + '</span>'
         });
         const marker = L.marker(position, {icon, title: label}).addTo(targetLayer);
         const element = marker.getElement();
@@ -42,8 +43,13 @@ window.drawJourneyNodes = function (map, layers, events, presses, options = {}) 
         return marker;
     }
 
-    function showNode(node, position, targetLayer) {
-        const marker = markerAt(position, title(node.event), 0, options.activeId === node.event.id, targetLayer);
+    function showNode(node, position, targetLayer, sequence) {
+        const marker = markerAt(position, title(node.event), 0, options.activeId === node.event.id, targetLayer, sequence);
+        if (options.ordered) {
+            marker.bindTooltip(title(node.event), {direction: "top", offset: [0, -14]});
+            marker.on("click", () => options.onSelect?.(node.event.id));
+            return marker;
+        }
         const content = document.createElement('div');
         const heading = document.createElement('strong');
         heading.textContent = title(node.event);
@@ -86,21 +92,37 @@ window.drawJourneyNodes = function (map, layers, events, presses, options = {}) 
             const wasExpanded = expanded === cluster;
             collapse();
             if (wasExpanded) return;
+            if (options.ordered) {
+                const zoom = Math.max(map.getZoom(), 17);
+                const center = options.centerForPoint?.(origin, zoom) || origin;
+                map.setView(center, zoom, {animate: false});
+            }
             expanded = cluster;
             const center = map.latLngToLayerPoint(origin);
             let index = 0;
+            const sequencePoints = [];
             for (let ring = 1; index < count; ring++) {
-                const radius = 36 + 33 * (ring - 1);
+                const radius = (options.ordered ? 48 : 36) + 33 * (ring - 1);
                 const slots = Math.min(count - index, Math.floor(2 * Math.PI * radius / 36));
                 for (let slot = 0; slot < slots; slot++) {
                     const angle = 2 * Math.PI * slot / slots - Math.PI / 2;
                     const offset = L.point(Math.cos(angle) * radius, Math.sin(angle) * radius);
                     const position = map.layerPointToLatLng(center.add(offset));
-                    L.polyline([origin, position], {
-                        color: '#555', weight: 1, dashArray: '2 4', interactive: false,
-                    }).addTo(spread);
-                    showNode(group[index++], position, spread);
+                    if (options.ordered) {
+                        sequencePoints.push(position);
+                    } else {
+                        L.polyline([origin, position], {
+                            color: '#555', weight: 1, dashArray: '2 4', interactive: false,
+                        }).addTo(spread);
+                    }
+                    const node = group[index++];
+                    showNode(node, position, spread, options.ordered ? index : undefined);
                 }
+            }
+            if (sequencePoints.length > 1) {
+                L.polyline(sequencePoints, {
+                    color: '#17623d', weight: 2, opacity: 0.85, dashArray: '4 5', interactive: false,
+                }).addTo(spread);
             }
         });
     }
