@@ -2027,3 +2027,12 @@ body {
     font: 700 16px / 1.3 var(--global-sans);
     margin: 12px 24px 12px 12px;
 }
+
+#resultState .journey-local-time {
+    font: 500 11px / 1.4 var(--global-mono) !important;
+    color: var(--global-muted);
+    margin-top: 7px;
+}
+#resultState .journey-local-time[hidden] {
+    display: none !important;
+}

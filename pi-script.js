@@ -27,6 +27,7 @@ let dayCounter = 1; // Day 計數器
         // 軌跡線相關
 let trajectoryLayer = null; // 軌跡線圖層
 let trajectoryData = []; // 軌跡點數據
+let lastJourneyEventId = null;
 let awakeningHistory = null;
 let awakeningHistoryRequest = null;
 let historyMarkersLayer = null; // 歷史點位圖層
@@ -285,6 +286,7 @@ window.addEventListener('piStoryReady', (event) => {
         if (storyElement && finalStory) {
             storyElement.textContent = '剛起床，正在清喉嚨，準備為你朗誦你的甦醒日誌.....';
             setTimeout(() => {
+                if (lastJourneyEventId) return;
                 console.log('🔥 顯示最終故事內容:', finalStory);
                 startStoryTypewriter(finalStory);
             }, 1000);
@@ -677,6 +679,75 @@ function updateConnectionStatus(connected) {
         return data;
     }
 
+    function requestJourney(action, values = {}) {
+        return postSharedAwakening('/api/journey', {action, userName: getConfiguredUserName(), ...values});
+    }
+
+    async function peekJourney() {
+        const requestId = crypto.randomUUID();
+        for (let attempt = 0; attempt < 40; attempt++) {
+            const result = await requestJourney('peek', {requestId});
+            if (result.event) return result;
+            await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+        throw new Error('旅程事件尚未準備完成');
+    }
+
+    function showJourneyEvent(journey) {
+        const event = journey.event || journey.events.at(-1);
+        if (!event) return;
+        lastJourneyEventId = event.id;
+        setState('result');
+        window.voiceStoryContent = event.story;
+        const byId = id => document.getElementById(id);
+        byId('cityName').textContent = journey.record.city_zh || journey.record.city;
+        byId('countryName').textContent = journey.record.country_zh || journey.record.country;
+        byId('localGreeting').textContent = event.place;
+        byId('coordinates').textContent = event.point.map(value => value.toFixed(4)).join(', ');
+        byId('wakeupDate').textContent = new Date(event.pressedAt).toLocaleDateString('zh-TW');
+        byId('journeyLocalTime').textContent = '當地時間 ' + event.localTime;
+        byId('journeyLocalTime').hidden = false;
+        byId('reservationDistance').hidden = true;
+        const flag = byId('countryFlag');
+        if (flag) flag.style.display = 'none';
+        stopTypeWriterEffect();
+        const story = byId('storyText');
+        story.textContent = event.story;
+        fitResultStory(event.story);
+        if (!mainInteractiveMap) initMainInteractiveMap();
+        const map = mainInteractiveMap;
+        if (!map) return;
+        if (historyMarkersLayer) historyMarkersLayer.remove();
+        if (trajectoryLayer) trajectoryLayer.remove();
+        historyMarkersLayer = L.layerGroup().addTo(map);
+        for (const stop of journey.events) {
+            if (stop.route.length > 1) L.polyline(stop.route,{color:'#166534',weight:3}).addTo(historyMarkersLayer);
+            const current = event.id === stop.id;
+            const label = document.createElement('span');
+            label.textContent = current ? event.title : stop.place;
+            const marker = L.circleMarker(stop.point,{radius:current?8:4,color:'#141514',weight:2,
+                fillColor:current?'#00ff00':'#278357',fillOpacity:1}).addTo(historyMarkersLayer)
+                .bindPopup(label,{className:'awakening-greeting',autoPan:false,offset:[0,-6]});
+            if (!current) continue;
+            const width = document.querySelector('#resultState .result-info-panel')?.offsetWidth || 0;
+            const zoom = 15;
+            const center = map.project(stop.point,zoom).subtract(L.point(width/2,0));
+            map.setView(map.unproject(center,zoom),zoom,{animate:false});
+            marker.openPopup();
+        }
+    }
+
+    async function syncJourneyEvent() {
+        if (document.hidden || currentState === 'loading') return;
+        try {
+            const journey = await requestJourney('read');
+            const event = journey.events.at(-1);
+            if (event && event.id !== lastJourneyEventId && currentState !== 'loading') showJourneyEvent(journey);
+        } catch (error) {
+            console.warn('無法同步旅程', error);
+        }
+    }
+
     async function confirmSharedAwakening() {
         const input = {
             action: 'wake-map-daily',
@@ -739,6 +810,16 @@ function updateConnectionStatus(connected) {
             if (resultTextDiv) resultTextDiv.textContent = '正在尋找你的甦醒城市...';
             console.log('🔄 開始尋找甦醒城市');
 
+            const known = await requestJourney('read');
+            if (known.record) {
+                const journey = await peekJourney();
+                showJourneyEvent(journey);
+                window.debugStartTheDay = 'JOURNEY_READY';
+                return;
+            }
+            lastJourneyEventId = null;
+            const localTime = document.getElementById('journeyLocalTime');
+            if (localTime) localTime.hidden = true;
             const shared = await confirmSharedAwakening();
             const record = shared.record;
             if (!record?.id) throw new Error('正在同步甦醒紀錄，請稍後重試');
@@ -762,6 +843,7 @@ function updateConnectionStatus(connected) {
             window.currentCityData = city;
             await displayAwakeningResult(city);
         } catch (error) {
+            window.debugStartTheDay = 'ERROR: ' + (error.message || '定位失敗');
             console.error('❌ 開始這一天失敗:', error);
             console.error('❌ 錯誤堆疊:', error.stack);
             setState('error', error.message || '發生未知錯誤');
@@ -2102,6 +2184,8 @@ document.addEventListener('DOMContentLoaded', () => {
     
     // 🔧 首先確保初始狀態正確
     ensureInitialState();
+    void syncJourneyEvent();
+    setInterval(syncJourneyEvent, 15000);
     
     console.log('🔍 初始狀態檢查:', {
         startTheDayFunction: typeof window.startTheDay,

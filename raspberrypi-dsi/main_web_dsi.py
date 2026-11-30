@@ -248,6 +248,10 @@ class WakeUpMapWebApp:
             
             result = self.web_controller.click_start_button()
             
+            if result and result.get('journey'):
+                self.logger.info("旅程事件已更新")
+                return
+
             if result and result.get('success'):
                 self.logger.info("開始按鈕點擊成功")
                 

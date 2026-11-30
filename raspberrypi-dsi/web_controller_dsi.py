@@ -294,6 +294,7 @@ class WebControllerDSI:
             def read_city_or_error(driver):
                 return driver.execute_script("""
                     const status = window.debugStartTheDay;
+                    if (status === 'JOURNEY_READY') return {journey: true};
                     if (typeof status === 'string' && status.startsWith('ERROR')) {
                         return {error: status};
                     }
@@ -321,6 +322,10 @@ class WebControllerDSI:
             if 'error' in outcome:
                 self.logger.warning("網頁定位失敗：%s", outcome['error'])
                 return {'success': False, 'error': outcome['error']}
+
+            if outcome.get('journey'):
+                self.logger.info("已顯示偷看此刻")
+                return {'success': True, 'journey': True}
 
             self.logger.info("甦醒城市：%s", outcome['city'])
             return {'success': True, 'message': '甦醒成功', 'result': f"甦醒城市: {outcome['city']}"}
