@@ -258,7 +258,7 @@ window.addEventListener('piStoryReady', (event) => {
             }
             return;
         }
-        const finalStory = storyData.fullContent || storyData.story || '';
+        const finalStory = storyData.story || storyData.fullContent || '';
         const resultData = {
             city: storyData.city || '',
             country: storyData.country || '',
@@ -679,13 +679,13 @@ function updateConnectionStatus(connected) {
 
     async function confirmSharedAwakening() {
         const input = {
-            action: 'wake-map',
+            action: 'wake-map-daily',
             userName: rawUserDisplayName,
             clientIsoTime: new Date().toISOString(),
             clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
         };
         let result = await postSharedAwakening('/api/shared-awakening', input);
-        for (let attempt = 0; result.hasReservation && !result.record && attempt < 4; attempt++) {
+        for (let attempt = 0; !result.record && attempt < 20; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 700));
             result = await postSharedAwakening('/api/shared-awakening', input);
         }
@@ -693,10 +693,19 @@ function updateConnectionStatus(connected) {
     }
 
     async function prepareSharedAwakeningContent(pageId) {
-        const result = await postSharedAwakening('/api/shared-awakening-content', {
+        const request = () => postSharedAwakening('/api/shared-awakening-content', {
             action: 'complete-awakening', pageId
         });
-        if (result.imageJob) await postSharedAwakening('/api/shared-awakening-image', result.imageJob);
+        let result = await request();
+        for (let attempt = 0; result.pending && attempt < 40; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            result = await request();
+        }
+        if (!result.content?.greeting || !(result.content.storyZh || result.content.story)) {
+            throw new Error('共用甦醒文尚未準備完成，請稍後重試');
+        }
+        if (result.imageJob) void postSharedAwakening('/api/shared-awakening-image', result.imageJob).catch(console.error);
+        return result.content;
     }
 
     async function startTheDay() {
@@ -706,6 +715,7 @@ function updateConnectionStatus(connected) {
         // 🔧 重置語音故事標記，確保新的一天全新開始
         window.voiceStoryDisplayed = false;
         window.voiceStoryContent = null;
+        window.piGeneratedStory = null;
         console.log('🔧 已重置語音故事標記');
         
         console.log('🌅 開始這一天被呼叫 (完整版本)');
@@ -730,129 +740,27 @@ function updateConnectionStatus(connected) {
             console.log('🔄 開始尋找甦醒城市');
 
             const shared = await confirmSharedAwakening();
-            if (shared.hasReservation) {
-                const record = shared.record;
-                if (!record) throw new Error('正在同步甦醒紀錄，請稍後重試');
-                const city = {
-                    name: record.city,
-                    country: record.country,
-                    latitude: record.latitude,
-                    longitude: record.longitude,
-                    timezone: record.wakeTimeZone,
-                    recordedAt: record.wakePressedAt || record.recordedAtDate || record.recordedAt || recordedAt,
-                    id: record.id,
-                    sharedWakeRecordId: record.id,
-                    wakeTargetCity: record.wakeTargetCity,
-                    wakeTargetCityZh: record.wakeTargetCityZh,
-                    wakeTargetLatitude: record.wakeTargetLatitude,
-                    wakeTargetLongitude: record.wakeTargetLongitude,
-                    wakeDistanceKm: record.wakeDistanceKm
-                };
-                window.currentCityData = city;
-                await displayAwakeningResult(city);
-                void prepareSharedAwakeningContent(record.id).catch(console.error);
-                return;
-            }
-
-            // 計算目標緯度
-            const targetLatitude = calculateTargetLatitudeFromTime();
-            console.log('🎯 目標緯度:', targetLatitude);
-            
-            // 計算 UTC 偏移量
-            const userLocalDate = new Date();
-            const userUTCHours = userLocalDate.getUTCHours();
-            const userUTCMinutes = userLocalDate.getUTCMinutes();
-            
-            // 驗證時間數值
-            if (isNaN(userUTCHours) || isNaN(userUTCMinutes)) {
-                console.error('❌ 獲取 UTC 時間失敗:', { userUTCHours, userUTCMinutes });
-                throw new Error('無法獲取有效的 UTC 時間');
-            }
-            
-            const userUTCTime = userUTCHours + userUTCMinutes / 60;
-            const targetLocalHour = 8; // 目標當地時間是早上8點
-            
-            let requiredUTCOffset = targetLocalHour - userUTCTime;
-            
-            // 驗證計算結果
-            if (isNaN(requiredUTCOffset)) {
-                console.error('❌ UTC 偏移量計算失敗:', { targetLocalHour, userUTCTime, requiredUTCOffset });
-                throw new Error('UTC 偏移量計算錯誤');
-            }
-            
-            // 調整 UTC 偏移量到合理範圍
-            while (requiredUTCOffset > 14) {
-                requiredUTCOffset -= 24;
-            }
-            while (requiredUTCOffset < -12) {
-                requiredUTCOffset += 24;
-            }
-            
-            // 最終驗證
-            if (isNaN(requiredUTCOffset) || requiredUTCOffset < -12 || requiredUTCOffset > 14) {
-                console.error('❌ UTC 偏移量範圍無效:', requiredUTCOffset);
-                requiredUTCOffset = 0; // 使用預設值
-                console.log('⚠️  使用預設 UTC 偏移量: 0');
-            }
-            
-            console.log('🕰️ UTC 偏移量:', requiredUTCOffset);
-            
-            // 呼叫 API 尋找城市
-            let response;
-            console.log('📡 準備呼叫 API...');
-            
-            const requestBody = {
-                targetUTCOffset: requiredUTCOffset
+            const record = shared.record;
+            if (!record?.id) throw new Error('正在同步甦醒紀錄，請稍後重試');
+            const content = await prepareSharedAwakeningContent(record.id);
+            const city = {
+                name: record.city,
+                country: record.country,
+                latitude: record.latitude,
+                longitude: record.longitude,
+                timezone: record.wakeTimeZone,
+                recordedAt: record.wakePressedAt || record.recordedAtDate || record.recordedAt || recordedAt,
+                id: record.id,
+                sharedWakeRecordId: record.id,
+                wakeTargetCity: record.wakeTargetCity,
+                wakeTargetCityZh: record.wakeTargetCityZh,
+                wakeTargetLatitude: record.wakeTargetLatitude,
+                wakeTargetLongitude: record.wakeTargetLongitude,
+                wakeDistanceKm: record.wakeDistanceKm,
+                awakeningContent: {greeting: content.greeting, story: content.storyZh || content.story}
             };
-            
-            if (targetLatitude === 'local') {
-                // 特例時間段：使用赤道附近作為備用方案
-                console.log('📡 呼叫 API (特例時間段，使用赤道附近)');
-                requestBody.targetLatitude = 0; // 赤道附近
-                requestBody.useLocalPosition = false;
-            } else {
-                // 使用計算的緯度
-                console.log('📡 呼叫 API (目標緯度:', targetLatitude, ', UTC偏移:', requiredUTCOffset, ')');
-                requestBody.targetLatitude = targetLatitude;
-                requestBody.useLocalPosition = false;
-            }
-            
-            response = await fetch('/api/find-city-geonames', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestBody)
-            });
-
-            console.log('📡 API 回應狀態:', response.status);
-            const data = await response.json();
-            console.log('📡 API 回應資料:', data);
-
-            if (data.success && data.city) {
-                console.log('🎉 API 成功回應，準備處理城市資料:', data.city);
-                
-                // 🌍 設定全域變數供樹莓派提取使用 (修正時區欄位格式)
-                window.currentCityData = {
-                    ...data.city,
-                    recordedAt,
-                    timezone: data.city.timezone?.timeZoneId || data.city.timezone || 'UTC'
-                };
-                console.log('🔗 已設定 window.currentCityData 供後端提取:', window.currentCityData);
-                
-                // 🔧 數據上傳已移至後端 audio_manager，前端僅負責顯示
-                console.log('📊 Firebase 上傳已由後端 audio_manager 處理，前端等待故事內容');
-
-                // 然後顯示結果 - 使用新的顯示元素
-                console.log('🎨 開始顯示甦醒結果...');
-                await displayAwakeningResult(data.city);
-                console.log('✅ 結果顯示完成');
-
-                console.log('✅ 甦醒城市尋找成功:', data.city);
-
-            } else {
-                console.error('❌ API 回應失敗:', data);
-                throw new Error(data.error || '尋找城市失敗');
-            }
-
+            window.currentCityData = city;
+            await displayAwakeningResult(city);
         } catch (error) {
             console.error('❌ 開始這一天失敗:', error);
             console.error('❌ 錯誤堆疊:', error.stack);

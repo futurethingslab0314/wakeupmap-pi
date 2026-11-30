@@ -299,6 +299,23 @@ class AudioManager:
             
             self.logger.info("🎧 準備完整問候語音頻（同步模式）...")
             
+            if city_data and city_data.get('sharedWakeRecordId'):
+                content = city_data.get('awakeningContent') or {}
+                greeting = content.get('greeting')
+                story = content.get('story')
+                if not greeting or not story:
+                    self.logger.error("共用甦醒文未就緒，跳過語音生成")
+                    return None, None
+
+                full_content = f"{greeting}。{story}"
+                story_content = dict(
+                    greeting=greeting, story=story, fullContent=full_content,
+                    city=city_name, country=country_name, countryCode=country_code,
+                    latitude=city_data['latitude'], longitude=city_data['longitude'],
+                )
+                audio_file = self._generate_audio_openai_direct(full_content, 'zh-TW', voice='nova')
+                return audio_file, story_content
+
             # 📡 獲取完整問候語和故事
             greeting_data = self._fetch_greeting_and_story_from_api(city_name, country_name, country_code)
             
