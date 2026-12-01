@@ -860,18 +860,65 @@ function updateConnectionStatus(connected) {
         });
     }
 
+    let lastDisplayedAwakeningId;
+    let syncingJourney = false;
+
+    function showSyncedAwakening(record) {
+        const story = (record?.story_zh || record?.story || '').trim();
+        const greeting = (record?.greeting || '').trim();
+        if (!record?.id || record.id === lastDisplayedAwakeningId || !story || !greeting
+            || greeting.startsWith('AWAKE //') || !record.city || !record.country
+            || !Number.isFinite(record.latitude) || !Number.isFinite(record.longitude)) return;
+        lastDisplayedAwakeningId = record.id;
+        const city = {
+            id: record.id,
+            name: record.city,
+            country: record.country,
+            latitude: record.latitude,
+            longitude: record.longitude,
+            recordedAt: record.wakePressedAt || record.recordedAtDate || record.recordedAt,
+            wakeTargetCity: record.wakeTargetCity,
+            wakeTargetCityZh: record.wakeTargetCityZh,
+            wakeTargetLatitude: record.wakeTargetLatitude,
+            wakeTargetLongitude: record.wakeTargetLongitude,
+            wakeDistanceKm: record.wakeDistanceKm,
+        };
+        window.currentCityData = city;
+        // Use the saved story as-is, without invoking Pi story generation or playback.
+        window.voiceStoryDisplayed = true;
+        window.voiceStoryContent = story;
+        document.getElementById('journeyLocalTime').hidden = true;
+        stopTypeWriterEffect();
+        updateResultData({...city, city: record.city_zh || city.name, greeting, story});
+        document.getElementById('localGreeting').textContent = greeting;
+        document.getElementById('coordinates').textContent = [city.latitude, city.longitude]
+            .map(value => value.toFixed(4)).join(', ');
+        document.getElementById('storyText').textContent = story;
+        setState('result');
+        fitResultStory(story);
+        void showAwakeningMap(city, greeting).catch(error => console.warn('無法顯示同步甦醒地圖', error));
+    }
+
     async function syncJourneyEvent() {
-        if (document.hidden || currentState === 'loading') return;
+        if (syncingJourney || document.hidden || currentState === 'loading') return;
+        syncingJourney = true;
         try {
             const journey = await requestJourney('read');
             const event = journey.events.at(-1);
-            if (!event || currentState === 'loading') return;
+            if (document.hidden || currentState === 'loading') return;
+            if (!event) {
+                if (currentState === 'waiting') showSyncedAwakening(journey.record);
+                return;
+            }
+            lastDisplayedAwakeningId = journey.record?.id;
             if (event.id !== lastJourneyEventId) showJourneyEvent(journey);
             else if (currentState === 'result' && (journey.presses || []).length !== lastJourneyPressCount) {
                 showJourneyEvent(journey, false);
             }
         } catch (error) {
             console.warn('無法同步旅程', error);
+        } finally {
+            syncingJourney = false;
         }
     }
 
@@ -973,6 +1020,7 @@ function updateConnectionStatus(connected) {
             };
             window.currentCityData = city;
             await displayAwakeningResult(city);
+            if (currentState === 'result') lastDisplayedAwakeningId = record.id;
         } catch (error) {
             window.debugStartTheDay = 'ERROR: ' + (error.message || '定位失敗');
             console.error('❌ 開始這一天失敗:', error);
