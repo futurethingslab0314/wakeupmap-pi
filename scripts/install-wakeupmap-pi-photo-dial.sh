@@ -72,7 +72,7 @@ WAKEUP_SCRIPT_EOF
 cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
 (() => {
     if (window.wakeupPhotoDial) return;
-    let selected, map, wrapped, overlay, canvas, picture, shownUrl;
+    let selected, map, wrapped, overlay, canvas, picture, waiting, shownUrl;
     let position = 0;
     const images = new Map();
 
@@ -143,16 +143,35 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         canvas.style.imageRendering = 'pixelated';
         picture.style.objectFit = 'cover';
         overlay.append(canvas, picture);
-        document.body.append(overlay);
+        waiting = document.createElement('span');
+        waiting.id = 'wakeup-photo-dial-waiting';
+        waiting.setAttribute('role', 'status');
+        waiting.setAttribute('aria-label', '照片準備中');
+        Object.assign(waiting.style, {
+            position: 'fixed', width: '9px', height: '9px', display: 'none',
+            zIndex: '9999', background: '#00dc47', pointerEvents: 'none',
+            boxShadow: '-12px 3px #00a738, 12px -3px #7fff9c, 0 0 0 2px #173327',
+        });
+        document.body.append(overlay, waiting);
+        if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            waiting.animate([
+                {transform: 'translate(-50%, -50%)'},
+                {transform: 'translate(-50%, -14px)'},
+                {transform: 'translate(-50%, -50%)'},
+            ], {duration: 950, iterations: Infinity, easing: 'steps(4, end)'});
+        } else {
+            waiting.style.transform = 'translate(-50%, -50%)';
+        }
     }
 
     function hide() {
         if (overlay) overlay.style.display = 'none';
+        if (waiting) waiting.style.display = 'none';
     }
 
     function paint() {
         const eventTitle = document.getElementById('journeyLocalTime');
-        if (!selected || !map || !(position > 0.02) || !eventTitle?.getClientRects().length ||
+        if (!selected || !map || !eventTitle?.getClientRects().length ||
             !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place)) {
             hide();
             return;
@@ -171,7 +190,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
                 console.warn('WakeUpMap photo dial:', error.message);
             });
         }
-        if (!state.image) {
+        if (position <= 0.02) {
             hide();
             return;
         }
@@ -181,6 +200,14 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         const rect = map.getContainer().getBoundingClientRect();
         const x = Math.max(0, Math.min(w, rect.left + point.x));
         const y = Math.max(0, Math.min(h, rect.top + point.y));
+        if (!state.image) {
+            overlay.style.display = 'none';
+            waiting.style.left = x + 'px';
+            waiting.style.top = y + 'px';
+            waiting.style.display = 'block';
+            return;
+        }
+        waiting.style.display = 'none';
         const radius = (position >= 0.99 ? 1 : position) *
             (Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24);
         overlay.style.clipPath = `circle(${radius}px at ${x}px ${y}px)`;
@@ -215,6 +242,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
 WAKEUP_SCRIPT_EOF
 cat > "$package_dir/install.py" <<'WAKEUP_SCRIPT_EOF'
 import ast
+import hashlib
 import re
 import shutil
 import tempfile
@@ -241,10 +269,13 @@ if "# WakeUpMap photo dial" not in source:
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
+managed_hashes = {'photo_dial.py': '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', 'photo_dial.js': '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d'}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
-    if target.exists() and target.read_bytes() != (assets / name).read_bytes():
-        sys.exit(f"{name} 已存在且內容不同，尚未修改檔案。")
+    if target.exists():
+        existing = target.read_bytes()
+        if existing != (assets / name).read_bytes() and hashlib.sha256(existing).hexdigest() != managed_hashes[name]:
+            sys.exit(f"{name} 已有本機修改，尚未覆蓋。")
 env = root / ".env"
 old_env = env.read_text() if env.exists() else ""
 new_env, count = re.subn(r"(?m)^WAKEUPMAP_PHOTO_DIAL=.*$", "WAKEUPMAP_PHOTO_DIAL=1", old_env)
@@ -253,6 +284,9 @@ if not count:
 
 backup = Path(tempfile.mkdtemp(prefix=".backup-photo-dial.", dir=folder))
 shutil.copy2(entry, backup / entry.name)
+for name in managed_hashes:
+    if (folder / name).exists():
+        shutil.copy2(folder / name, backup / name)
 if env.exists():
     shutil.copy2(env, backup / ".env")
 
