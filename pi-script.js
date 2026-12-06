@@ -715,10 +715,12 @@ function updateConnectionStatus(connected) {
         return postSharedAwakening('/api/journey', {action, userName: getConfiguredUserName(), ...values});
     }
 
-    async function peekJourney() {
+    async function peekJourney(carryPrevious = false, recordId) {
         const requestId = crypto.randomUUID();
+        const clientPressedAt = new Date().toISOString();
+        const clientTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
         for (let attempt = 0; attempt < 40; attempt++) {
-            const result = await requestJourney('peek', {requestId});
+            const result = await requestJourney('peek', {requestId, carryPrevious, recordId, clientPressedAt, clientTimeZone});
             if (result.event) return result;
             await new Promise(resolve => setTimeout(resolve, 1500));
         }
@@ -847,7 +849,7 @@ function updateConnectionStatus(connected) {
         }
         function selectPhotoEvent(selected) {
             window.wakeupJourneyPhotoSelection = {
-                event: selected, map, layer: historyMarkersLayer, userName: getConfiguredUserName()
+                event: selected, map, layer: historyMarkersLayer, userName: getConfiguredUserName(), recordId: journey.record.id
             };
         }
         selectPhotoEvent(event);
@@ -873,10 +875,10 @@ function updateConnectionStatus(connected) {
     let lastDisplayedAwakeningId;
     let syncingJourney = false;
 
-    function showSyncedAwakening(record) {
+    function showSyncedAwakening(record, force = false) {
         const story = (record?.story_zh || record?.story || '').trim();
         const greeting = (record?.greeting || '').trim();
-        if (!record?.id || record.id === lastDisplayedAwakeningId || !story || !greeting
+        if (!record?.id || (!force && record.id === lastDisplayedAwakeningId) || !story || !greeting
             || greeting.startsWith('AWAKE //') || !record.city || !record.country
             || !Number.isFinite(record.latitude) || !Number.isFinite(record.longitude)) return;
         lastDisplayedAwakeningId = record.id;
@@ -908,13 +910,14 @@ function updateConnectionStatus(connected) {
         setState('result');
         fitResultStory(story);
         void showAwakeningMap(city, greeting).catch(error => console.warn('無法顯示同步甦醒地圖', error));
+        return true;
     }
 
     async function syncJourneyEvent() {
         if (syncingJourney || document.hidden || currentState === 'loading') return;
         syncingJourney = true;
         try {
-            const journey = await requestJourney('read');
+            const journey = await requestJourney('read', {carryPrevious: true});
             const event = journey.events.at(-1);
             if (document.hidden || currentState === 'loading') return;
             if (!event) {
@@ -964,7 +967,50 @@ function updateConnectionStatus(connected) {
         return result.content;
     }
 
+    let wakeButtonFeedback;
+    let wakeButtonFeedbackTimer;
+    function buttonFeedback() {
+        if (wakeButtonFeedback) return wakeButtonFeedback;
+        const root = document.createElement('div');
+        root.id = 'wakeup-button-progress';
+        root.style.cssText = 'position:fixed;z-index:10100;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;color:#fff;background:#17241e;padding:14px 24px;border-radius:12px;font-size:19px;text-align:center;box-shadow:0 4px 18px #0005';
+        const ring = document.createElement('div');
+        ring.style.cssText = 'width:44px;height:44px;border-radius:50%;margin:0 auto 8px;display:grid;place-items:center';
+        const center = document.createElement('span');
+        center.style.cssText = 'width:34px;height:34px;border-radius:50%;background:#17241e';
+        ring.append(center);
+        const label = document.createElement('div');
+        root.append(ring, label);
+        document.body.append(root);
+        return (wakeButtonFeedback = {root, ring, label});
+    }
+
+    window.wakeupButtonProgress = value => {
+        if (value === null || value < 0.08) {
+            if (wakeButtonFeedback) wakeButtonFeedback.root.hidden = true;
+            return;
+        }
+        clearTimeout(wakeButtonFeedbackTimer);
+        const {root, ring, label} = buttonFeedback();
+        ring.hidden = false;
+        ring.style.background = 'conic-gradient(#00ef46 ' + Math.round(value * 360) + 'deg, #45584d 0deg)';
+        label.textContent = value === 1 ? '放開即可起床' : '長按起床';
+        root.hidden = false;
+    };
+
+    function flashWakeButtonMessage(message) {
+        clearTimeout(wakeButtonFeedbackTimer);
+        const {root, ring, label} = buttonFeedback();
+        ring.hidden = true;
+        label.textContent = message;
+        root.hidden = false;
+        wakeButtonFeedbackTimer = setTimeout(() => { root.hidden = true; }, 2600);
+    }
+
     async function startTheDay() {
+        const intent = window.wakeupNextButtonIntent;
+        window.wakeupNextButtonIntent = undefined;
+        window.wakeupSteadyResult = false;
         // 立即設置調試標記
         window.debugStartTheDay = 'STARTED';
         
@@ -995,10 +1041,25 @@ function updateConnectionStatus(connected) {
             if (resultTextDiv) resultTextDiv.textContent = '正在尋找你的甦醒城市...';
             console.log('🔄 開始尋找甦醒城市');
 
-            const known = await requestJourney('read');
-            if (known.record) {
+            const carryPrevious = intent === 'peek';
+            const known = await requestJourney('read', {carryPrevious});
+            if (intent === 'wake' && known.record && showSyncedAwakening(known.record, true)) {
+                lastJourneyEventId = known.events.at(-1)?.id;
+                lastJourneyPressCount = (known.presses || []).length;
+                window.wakeupSteadyResult = true;
+                window.debugStartTheDay = 'JOURNEY_READY';
+                return;
+            }
+            if (intent === 'peek' && !known.record) {
+                setState('waiting');
+                flashWakeButtonMessage('長按 2 秒開始甦醒');
+                window.wakeupSteadyResult = true;
+                window.debugStartTheDay = 'JOURNEY_READY';
+                return;
+            }
+            if (known.record && intent !== 'wake') {
                 stopJourneyLoading = beginJourneyLoading(known);
-                const journey = await peekJourney();
+                const journey = await peekJourney(carryPrevious, carryPrevious ? known.record.id : undefined);
                 stopJourneyLoading();
                 stopJourneyLoading = undefined;
                 showJourneyEvent(journey, true, true);
