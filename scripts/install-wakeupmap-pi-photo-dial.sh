@@ -195,13 +195,20 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     }
 
     function paint() {
+        if (Object.hasOwn(window, 'wakeupJourneyPhotoSelection')) {
+            const current = window.wakeupJourneyPhotoSelection;
+            selected = current?.event;
+            map = current?.map;
+            markerLayer = current?.layer;
+        }
         const eventTitle = document.getElementById('journeyLocalTime');
         if (!selected || !map || !eventTitle?.getClientRects().length ||
-            !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place)) {
+            (!Object.hasOwn(window, 'wakeupJourneyPhotoSelection') &&
+                !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place))) {
             hide();
             return;
         }
-        const userName = String(window.env?.USER_NAME || 'YuPie').trim();
+        const userName = String(window.wakeupJourneyPhotoSelection?.userName || window.env?.USER_NAME || 'YuPie').trim();
         const key = JSON.stringify([userName, selected.id, selected.imageRevision]);
         let state = images.get(key);
         if (!state || state.retryAt < Date.now()) {
@@ -335,7 +342,7 @@ if "# WakeUpMap photo dial" not in source:
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde',), 'photo_dial.js': ('5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde'), 'photo_dial.js': ('5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
