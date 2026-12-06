@@ -6,9 +6,38 @@ trap 'rm -rf -- "$package_dir"' EXIT
 cat > "$package_dir/photo_dial.py" <<'WAKEUP_SCRIPT_EOF'
 """Read MCP3008 CH0 and pass its position to the kiosk page."""
 import atexit
+import json
+import os
 import threading
 import time
 from pathlib import Path
+
+
+def _document_source(layout, source):
+    return "window.wakeupPhotoDialInitialLayout = " + json.dumps(layout) + ";\n" + source
+
+
+def _register_document(driver, layout, source):
+    if not getattr(driver, "_wakeup_photo_dial_registered", False):
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": _document_source(layout, source)},
+        )
+        driver._wakeup_photo_dial_registered = True
+
+
+def prepare_subtitle_layout(controller):
+    """Set the document-start layout before the controller visits the kiosk."""
+    if os.getenv("WAKEUPMAP_PI_STORY_LAYOUT") != "subtitles" or os.getenv("WAKEUPMAP_PHOTO_DIAL") != "1":
+        return
+    driver = getattr(controller, "driver", None)
+    if driver is None:
+        return
+    try:
+        source = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
+        _register_document(driver, "subtitles", source)
+    except Exception as error:
+        controller.logger.warning("未能在網頁載入前套用字幕版：%s", type(error).__name__)
 
 
 class PhotoDial:
@@ -29,14 +58,10 @@ class PhotoDial:
         self.last_value = None
         self.last_sent = 0
         self.driver = None
-        self.script_id = None
 
     def tick(self, driver):
         if driver is not self.driver:
-            result = driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument", {"source": self.script}
-            )
-            self.script_id = result["identifier"]
+            _register_document(driver, self.layout, self.script)
             self.driver = driver
         samples = []
         for _ in range(5):
@@ -53,7 +78,7 @@ class PhotoDial:
             value, self.layout,
         )
         if not ready:
-            driver.execute_script(self.script)
+            driver.execute_script(_document_source(self.layout, self.script))
             ready = driver.execute_script("return window.wakeupPhotoDial?.(arguments[0], arguments[1]);", value, self.layout)
         self.last_value, self.last_sent = value, now
         if isinstance(ready, dict):
@@ -179,9 +204,34 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     let selected, map, markerLayer, wrapped, overlay, canvas, picture, shownUrl;
     let waitingKey, waitingMarker, waitingAnimation;
     let position = 0;
+    let hasPosition = false;
     let lastCamera;
-    let layout = 'classic', hud, hudCity, hudFlag, hudCountry, hudGreeting, hudTime, subtitle, narration, subtitlePressId;
+    let layout = window.wakeupPhotoDialInitialLayout === 'subtitles' ? 'subtitles' : 'classic';
+    let hud, hudCity, hudFlag, hudCountry, hudGreeting, hudTime, subtitle, narration, subtitlePressId;
     let displayedId, subtitleText;
+    const legacyPanelRule = 'html.wakeup-subtitles #resultState .result-info-panel'
+        + '{opacity:0!important;pointer-events:none!important}';
+
+    function applyDocumentLayout() {
+        const root = document.documentElement;
+        if (!root) return false;
+        if (layout === 'subtitles' && !document.getElementById('wakeup-early-layout')) {
+            const early = document.createElement('style');
+            early.id = 'wakeup-early-layout';
+            early.textContent = legacyPanelRule;
+            root.append(early);
+        }
+        root.classList.toggle('wakeup-subtitles', layout === 'subtitles');
+        return true;
+    }
+
+    if (!applyDocumentLayout()) {
+        const observer = new MutationObserver(() => {
+            if (applyDocumentLayout()) observer.disconnect();
+        });
+        observer.observe(document, {childList: true});
+    }
+
     const sentenceSegments = new Intl.Segmenter('zh-Hant', {granularity: 'sentence'});
 
     function sentences(story) {
@@ -212,12 +262,8 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     function setupHud() {
         const css = document.createElement('style');
         css.textContent = `
-            body.wakeup-subtitles #resultState .result-info-panel {
-                opacity: 0 !important;
-                pointer-events: none !important;
-            }
             #wakeup-subtitle-hud { display: none; }
-            body.wakeup-subtitles:has(#resultState.active):not(:has(#loadingState.active)) #wakeup-subtitle-hud {
+            html.wakeup-subtitles:has(#resultState.active):not(:has(#loadingState.active)) #wakeup-subtitle-hud {
                 position: fixed; inset: 0; z-index: 10010; display: block; pointer-events: none;
                 font-family: inherit; color: white;
             }
@@ -446,6 +492,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             markerLayer = current?.layer;
         }
         updateHud();
+        if (!hasPosition) return;
         const eventTitle = document.getElementById('journeyLocalTime');
         if (!selected || !map || !eventTitle?.getClientRects().length ||
             (!Object.hasOwn(window, 'wakeupJourneyPhotoSelection') &&
@@ -579,8 +626,9 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
 
     window.wakeupPhotoDial = (value, requestedLayout = 'classic') => {
         layout = requestedLayout;
-        document.body.classList.toggle('wakeup-subtitles', layout === 'subtitles');
+        applyDocumentLayout();
         installHook();
+        hasPosition = true;
         position = Math.max(0, Math.min(1, Number(value) || 0));
         paint();
         const next = layout === 'subtitles' ? narration : null;
@@ -605,8 +653,22 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         return true;
     };
     // Runs at document start after kiosk refreshes. Hook the map helper before use.
-    document.addEventListener('DOMContentLoaded', installHook, {once: true, capture: true});
-    installHook();
+    function prepareResultWatch() {
+        installHook();
+        const result = document.getElementById('resultState');
+        if (result) {
+            const observer = new MutationObserver(() => {
+                if (layout === 'subtitles') paint();
+            });
+            observer.observe(result, {attributes: true, attributeFilter: ['class']});
+        }
+        if (layout === 'subtitles') paint();
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', prepareResultWatch, {once: true, capture: true});
+    } else {
+        prepareResultWatch();
+    }
 })();
 WAKEUP_SCRIPT_EOF
 cat > "$package_dir/install.py" <<'WAKEUP_SCRIPT_EOF'
@@ -654,12 +716,29 @@ if "# WakeUpMap single story narration" not in source:
         indent + f"if subtitle_owns_press(self, {result}):\n",
         indent + "    return\n",
     ]))
+if "# WakeUpMap subtitle layout before navigation" not in source:
+    raw_load = ast.dump(ast.parse("self.web_controller.load_website()", mode="eval").body)
+    statements = []
+    for node in ast.walk(app):
+        expression = node.value if isinstance(node, (ast.Expr, ast.Assign)) else node.test if isinstance(node, ast.If) else None
+        if expression is not None and any(isinstance(value, ast.Call) and ast.dump(value) == raw_load
+                                         for value in ast.walk(expression)):
+            statements.append(node)
+    if len(statements) != 1:
+        sys.exit("網頁啟動流程與預期不同，尚未修改檔案。")
+    statement = statements[0]
+    indent = " " * statement.col_offset
+    additions.append((statement.lineno - 1, [indent + line + "\n" for line in (
+        "# WakeUpMap subtitle layout before navigation",
+        "from photo_dial import prepare_subtitle_layout",
+        "prepare_subtitle_layout(self.web_controller)",
+    )]))
 for offset, insertion in sorted(additions, reverse=True):
     lines[offset:offset] = insertion
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
