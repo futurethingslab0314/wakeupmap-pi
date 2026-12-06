@@ -488,6 +488,28 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         throw Error('Event image still pending');
     }
 
+    async function breakfastFor(pageId) {
+        for (let attempt = 0; attempt < 16; attempt++) {
+            const response = await fetch('/api/shared-awakening-image', {
+                method: 'POST',
+                cache: 'no-store',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({pageId, awakeningRecord: true}),
+                signal: AbortSignal.timeout(185000),
+            });
+            const payload = await response.json();
+            if (!response.ok && !payload.pending) throw Error('Breakfast image HTTP ' + response.status);
+            if (payload.imageUrl) {
+                const image = new Image();
+                image.src = payload.imageUrl;
+                await image.decode();
+                return image;
+            }
+            await new Promise(resolve => setTimeout(resolve, 4000));
+        }
+        throw Error('Breakfast image still pending');
+    }
+
     function buildOverlay() {
         overlay = document.createElement('div');
         overlay.id = 'wakeup-photo-dial-overlay';
@@ -583,21 +605,27 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             return;
         }
         const eventTitle = document.getElementById('journeyLocalTime');
-        if (!selected || !map || !eventTitle?.getClientRects().length ||
+        const wake = window.currentCityData;
+        const pageId = wake?.sharedWakeRecordId || wake?.id;
+        const breakfast = !selected && pageId && Number.isFinite(wake?.latitude) && Number.isFinite(wake?.longitude);
+        const photoEvent = breakfast ? {id: pageId, point: [wake.latitude, wake.longitude]} : selected;
+        const photoMap = selectedMap();
+        if (!photoEvent || !photoMap || (!breakfast && (!eventTitle?.getClientRects().length ||
             (!Object.hasOwn(window, 'wakeupJourneyPhotoSelection') &&
-                !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place))) {
+                !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place))))) {
             updateMapGreeting();
             hide();
             return;
         }
         const userName = String(window.wakeupJourneyPhotoSelection?.userName || window.env?.USER_NAME || 'YuPie').trim();
-        const key = JSON.stringify([userName, selected.id, selected.imageRevision]);
+        const key = JSON.stringify([breakfast ? 'breakfast' : 'journey', userName, photoEvent.id, photoEvent.imageRevision]);
         let state = images.get(key);
         if (!state || state.retryAt < Date.now()) {
             state = {};
             images.set(key, state);
-            const eventId = selected.id;
-            imageFor(userName, eventId).then(image => {
+            const eventId = photoEvent.id;
+            const request = breakfast ? breakfastFor(eventId) : imageFor(userName, eventId);
+            request.then(image => {
                 state.image = image;
                 state.animateOnSample = waitingKey === key;
                 // Let the next ADC sample set the reveal size, even if the
@@ -623,14 +651,14 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         const camera = {key, step: Math.round(descent * 55), left, w, h};
         if (!lastCamera || Object.keys(camera).some(field => camera[field] !== lastCamera[field])) {
             lastCamera = camera;
-            const zoom = Math.min(map.getMaxZoom(), 4.25 + 12.75 * camera.step / 55);
-            const mapRect = map.getContainer().getBoundingClientRect();
-            const projected = map.project(selected.point, zoom);
+            const zoom = Math.min(photoMap.getMaxZoom(), 4.25 + 12.75 * camera.step / 55);
+            const mapRect = photoMap.getContainer().getBoundingClientRect();
+            const projected = photoMap.project(photoEvent.point, zoom);
             const dx = left + w / 2 - (mapRect.left + mapRect.width / 2);
             const dy = h / 2 - (mapRect.top + mapRect.height / 2);
-            const center = map.unproject([projected.x - dx, projected.y - dy], zoom);
-            map.options.zoomSnap = 0;
-            map.setView(center, zoom, {animate: false});
+            const center = photoMap.unproject([projected.x - dx, projected.y - dy], zoom);
+            photoMap.options.zoomSnap = 0;
+            photoMap.setView(center, zoom, {animate: false});
         }
         updateMapGreeting();
         if (photoProgress <= 0) {
@@ -641,7 +669,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         if (!state.image) {
             cancelArrival();
             if (overlay) overlay.style.display = 'none';
-            pulseMarker(key);
+            if (!breakfast) pulseMarker(key);
             return;
         }
         stopWaiting();
@@ -653,8 +681,8 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         }
         if (!overlay) buildOverlay();
         overlay.style.width = w + 'px';
-        const point = map.latLngToContainerPoint(selected.point);
-        const rect = map.getContainer().getBoundingClientRect();
+        const point = photoMap.latLngToContainerPoint(photoEvent.point);
+        const rect = photoMap.getContainer().getBoundingClientRect();
         const x = Math.max(0, Math.min(w, rect.left + point.x - left));
         const y = Math.max(0, Math.min(h, rect.top + point.y));
         if (arrival && arrival.key !== key) cancelArrival();
@@ -662,7 +690,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         // the story object centered in the generated photo.
         const reveal = Math.min(1, photoProgress / 0.45);
         const closeup = Math.max(0, (photoProgress - 0.62) / 0.38);
-        const crop = 1 + 2.4 * closeup * closeup * (3 - 2 * closeup);
+        const crop = breakfast ? 1 : 1 + 2.4 * closeup * closeup * (3 - 2 * closeup);
         let opening = reveal;
         const coverRadius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24;
         if (arrival) {
@@ -830,7 +858,7 @@ for offset, insertion in sorted(additions, reverse=True):
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '70254906633a68271900e33798d1bcf9945c28a1aa50358d0a4bd1b12cd2f3c6', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'c7675c99adf4238475480f40d6ec6caf0f871bbf428c34c23a1beef988308de2', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '17a8a602f7b6b1c1013c205a4ca6faff42c7437d5d9d78b8fbc32815859e42c8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '6707973025b17306bdfc7090407c403a04dca2f3108e2e2d0939c15f63385b27', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'e4835aabce38e9b595183957a771e3aebbf7bd26bb5fd253e35bb1a096766127', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '70254906633a68271900e33798d1bcf9945c28a1aa50358d0a4bd1b12cd2f3c6', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'c7675c99adf4238475480f40d6ec6caf0f871bbf428c34c23a1beef988308de2', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '17a8a602f7b6b1c1013c205a4ca6faff42c7437d5d9d78b8fbc32815859e42c8', '21986d69bf49f68166f5b202696be56e713b62a449e5528664da93d151b46d81', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '6707973025b17306bdfc7090407c403a04dca2f3108e2e2d0939c15f63385b27', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'e4835aabce38e9b595183957a771e3aebbf7bd26bb5fd253e35bb1a096766127', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
