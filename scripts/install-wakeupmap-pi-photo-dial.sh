@@ -210,9 +210,8 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         waiting.style.display = 'none';
         const radius = (position >= 0.99 ? 1 : position) *
             (Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24);
-        overlay.style.clipPath = `circle(${radius}px at ${x}px ${y}px)`;
         overlay.style.display = 'block';
-        const full = position >= 0.96;
+        const full = position >= 0.99;
         picture.style.visibility = full ? 'visible' : 'hidden';
         canvas.style.visibility = full ? 'hidden' : 'visible';
         const image = state.image;
@@ -226,7 +225,23 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         canvas.height = Math.max(1, Math.ceil(h / pixel));
         const scale = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
         const iw = image.naturalWidth * scale, ih = image.naturalHeight * scale;
-        canvas.getContext('2d').drawImage(image, (canvas.width - iw) / 2, (canvas.height - ih) / 2, iw, ih);
+        const context = canvas.getContext('2d');
+        context.drawImage(image, (canvas.width - iw) / 2, (canvas.height - ih) / 2, iw, ih);
+
+        // Rasterize the fade in the low-resolution canvas so its edge
+        // enlarges as square pixels along with the photograph.
+        const pixelScale = canvas.width / w;
+        const cx = x * pixelScale, cy = y * canvas.height / h;
+        const outer = radius * pixelScale;
+        const inner = Math.max(0, outer - 4);
+        const mask = context.createRadialGradient(cx, cy, inner, cx, cy, outer);
+        mask.addColorStop(0, 'rgba(0, 0, 0, 1)');
+        mask.addColorStop(0.55, 'rgba(0, 0, 0, 0.64)');
+        mask.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        context.globalCompositeOperation = 'destination-in';
+        context.fillStyle = mask;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.globalCompositeOperation = 'source-over';
     }
 
     window.wakeupPhotoDial = value => {
@@ -269,12 +284,12 @@ if "# WakeUpMap photo dial" not in source:
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', 'photo_dial.js': '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d'}
+managed_hashes = {'photo_dial.py': ('57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde',), 'photo_dial.js': ('618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
         existing = target.read_bytes()
-        if existing != (assets / name).read_bytes() and hashlib.sha256(existing).hexdigest() != managed_hashes[name]:
+        if existing != (assets / name).read_bytes() and hashlib.sha256(existing).hexdigest() not in managed_hashes[name]:
             sys.exit(f"{name} 已有本機修改，尚未覆蓋。")
 env = root / ".env"
 old_env = env.read_text() if env.exists() else ""
