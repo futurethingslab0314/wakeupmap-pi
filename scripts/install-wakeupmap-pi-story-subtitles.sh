@@ -207,8 +207,8 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     let hasPosition = false;
     let lastCamera;
     let layout = window.wakeupPhotoDialInitialLayout === 'subtitles' ? 'subtitles' : 'classic';
-    let hud, hudCity, hudFlag, hudCountry, hudGreeting, hudTime, subtitle, narration, subtitlePressId;
-    let displayedId, subtitleText;
+    let hud, hudCity, hudFlag, hudCountry, hudTime, subtitle, narration, subtitlePressId;
+    let displayedId, subtitleText, greetingBubble, greetingMap, greetingEventId;
     const legacyPanelRule = 'html.wakeup-subtitles #resultState .result-info-panel'
         + '{opacity:0!important;pointer-events:none!important}';
 
@@ -282,8 +282,21 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             #wakeup-subtitle-hud .wakeup-caption-country img {
                 width: 1.27em; height: .95em; flex: none; object-fit: contain;
             }
-            #wakeup-subtitle-hud .wakeup-caption-greeting { color: #9affb2; overflow-wrap: anywhere; }
-            #wakeup-subtitle-hud .wakeup-caption-greeting:empty { display: none; }
+            #wakeup-map-greeting { display: none; }
+            html.wakeup-subtitles:has(#resultState.active):not(:has(#loadingState.active))
+            #wakeup-map-greeting[data-visible="true"] {
+                display: block; position: fixed; z-index: 9998; pointer-events: none;
+                transform: translate(-50%, calc(-100% - 14px));
+                background: #fff; color: #142019; border: 1px solid #243b29;
+                border-top: 3px solid #00ec41; border-radius: 7px;
+                padding: .43em .72em; max-width: min(75vw, 26rem);
+                font-size: clamp(17px, 2.25vw, 31px); font-weight: 650;
+                text-align: center; box-shadow: 0 4px 15px #0003;
+            }
+            #wakeup-map-greeting::after {
+                content: ''; position: absolute; left: var(--tip, 50%); top: 100%;
+                transform: translateX(-50%); border: 8px solid transparent; border-top-color: #fff;
+            }
             #wakeup-subtitle-hud .wakeup-caption-line {
                 position: absolute; bottom: clamp(18px, 5vh, 56px); left: 50%; transform: translateX(-50%);
                 width: max-content; max-width: 86vw; text-align: center;
@@ -309,15 +322,15 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         countryRow.append(hudFlag, hudCountry);
         hudTime = document.createElement('div');
         hudTime.className = 'wakeup-caption-meta';
-        hudGreeting = document.createElement('div');
-        hudGreeting.className = 'wakeup-caption-meta wakeup-caption-greeting';
-        hudGreeting.dir = 'auto';
-        place.append(hudCity, countryRow, hudTime, hudGreeting);
+        place.append(hudCity, countryRow, hudTime);
+        greetingBubble = document.createElement('div');
+        greetingBubble.id = 'wakeup-map-greeting';
+        greetingBubble.dir = 'auto';
         subtitle = document.createElement('div');
         subtitle.className = 'wakeup-caption-line';
         subtitle.setAttribute('aria-live', 'off');
         hud.append(place, subtitle);
-        document.body.append(css, hud);
+        document.body.append(css, greetingBubble, hud);
     }
 
     function updateHud() {
@@ -339,8 +352,6 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             hudFlag.hidden = false;
             hudFlag.src = flag;
         }
-        hudGreeting.textContent = selected?.localGreeting || (!selected ? text('localGreeting') : '');
-        hudGreeting.lang = selected?.greetingLanguage || '';
         hudTime.textContent = [selected?.localDate?.replaceAll('-', '/') || text('wakeupDate'),
             selected?.localTime].filter(Boolean).join('  ·  ');
         if (subtitle.textContent !== subtitleText) subtitle.textContent = subtitleText;
@@ -348,6 +359,42 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     let arrival = null;
     let frame = 0;
     const images = new Map();
+
+    function updateMapGreeting() {
+        if (!greetingBubble) return;
+        if (layout !== 'subtitles' || window.currentState !== 'result' ||
+            !selected?.localGreeting?.trim() || !map) {
+            greetingBubble.dataset.visible = 'false';
+            return;
+        }
+        const point = map.latLngToContainerPoint(selected.point);
+        const rect = map.getContainer().getBoundingClientRect();
+        const x = rect.left + point.x, y = rect.top + point.y;
+        if (x < 0 || x > window.innerWidth || y < 50 || y > window.innerHeight) {
+            greetingBubble.dataset.visible = 'false';
+            return;
+        }
+        if (greetingEventId !== selected.id) {
+            map.closePopup?.();
+            greetingEventId = selected.id;
+        }
+        greetingBubble.textContent = selected.localGreeting;
+        greetingBubble.lang = selected.greetingLanguage || '';
+        greetingBubble.dataset.visible = 'true';
+        const halfWidth = greetingBubble.offsetWidth / 2;
+        const left = Math.max(halfWidth + 10, Math.min(window.innerWidth - halfWidth - 10, x));
+        greetingBubble.style.left = left + 'px';
+        greetingBubble.style.top = y + 'px';
+        greetingBubble.style.setProperty('--tip', (halfWidth + x - left) + 'px');
+    }
+
+    function followGreetingMap() {
+        if (greetingMap === map) return;
+        greetingMap?.off?.('move zoom resize', updateMapGreeting);
+        greetingMap = map;
+        greetingEventId = null;
+        greetingMap?.on?.('move zoom resize', updateMapGreeting);
+    }
 
     function installHook() {
         const draw = window.drawJourneyNodes;
@@ -492,11 +539,16 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             markerLayer = current?.layer;
         }
         updateHud();
-        if (!hasPosition) return;
+        followGreetingMap();
+        if (!hasPosition) {
+            updateMapGreeting();
+            return;
+        }
         const eventTitle = document.getElementById('journeyLocalTime');
         if (!selected || !map || !eventTitle?.getClientRects().length ||
             (!Object.hasOwn(window, 'wakeupJourneyPhotoSelection') &&
                 !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place))) {
+            updateMapGreeting();
             hide();
             return;
         }
@@ -542,6 +594,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             map.options.zoomSnap = 0;
             map.setView(center, zoom, {animate: false});
         }
+        updateMapGreeting();
         if (photoProgress <= 0) {
             state.animateOnSample = false;
             hide();
@@ -569,8 +622,9 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         if (arrival && arrival.key !== key) cancelArrival();
         // Finish revealing the overhead scene before moving the crop toward
         // the story object centered in the generated photo.
-        const reveal = Math.min(1, photoProgress / 0.56);
-        const crop = 1 + 1.65 * Math.max(0, (photoProgress - 0.56) / 0.44);
+        const reveal = Math.min(1, photoProgress / 0.45);
+        const closeup = Math.max(0, (photoProgress - 0.62) / 0.38);
+        const crop = 1 + 2.4 * closeup * closeup * (3 - 2 * closeup);
         let opening = reveal;
         const coverRadius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24;
         if (arrival) {
@@ -591,7 +645,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         const radius = opening * coverRadius;
         overlay.style.display = 'block';
         const full = !arrival && reveal === 1;
-        picture.style.transform = `scale(${crop})`;
+        picture.style.transform = `scale(${crop.toFixed(3)})`;
         picture.style.visibility = full ? 'visible' : 'hidden';
         canvas.style.visibility = full ? 'hidden' : 'visible';
         const image = state.image;
@@ -738,7 +792,7 @@ for offset, insertion in sorted(additions, reverse=True):
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '70254906633a68271900e33798d1bcf9945c28a1aa50358d0a4bd1b12cd2f3c6', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'e4835aabce38e9b595183957a771e3aebbf7bd26bb5fd253e35bb1a096766127', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
