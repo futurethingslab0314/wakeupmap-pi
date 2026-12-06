@@ -7,10 +7,36 @@
     let idleSince = null;
     let checking = false;
     let reloading = false;
+    const pageUrl = new URL(window.location.href);
+    const retryKey = "wakeupmap-pi-update-attempt";
+    const releaseParameter = "pi-update";
+
+    function alreadyTried(version) {
+        if (pageUrl.searchParams.get(releaseParameter) === version) return true;
+        try {
+            return sessionStorage.getItem(retryKey) === version;
+        } catch {
+            return false;
+        }
+    }
+
+    function loadRelease(version) {
+        if (alreadyTried(version)) return;
+        const next = new URL(pageUrl);
+        next.searchParams.set(releaseParameter, version);
+        try {
+            sessionStorage.setItem(retryKey, version);
+        } catch {
+            // The URL still records the attempt if session storage is disabled.
+        }
+        reloading = true;
+        window.location.replace(next.href);
+    }
 
     function trackStandby() {
         const log = document.querySelector('#historyLogModal');
-        const isIdle = document.querySelector('#waitingState.active')
+        const waiting = document.querySelector('#waitingState.active');
+        const isIdle = waiting && getComputedStyle(waiting).visibility !== 'hidden'
             && !document.querySelector('#loadingState.active, #resultState.active, #errorState.active, #throatClearingPopup.show')
             && (!log || getComputedStyle(log).display === 'none');
         idleSince = isIdle ? idleSince ?? performance.now() : null;
@@ -45,8 +71,7 @@
             trackStandby();
             if (typeof version === 'string' && version && version !== loadedVersion
                 && idleSince !== null && performance.now() - idleSince >= interval) {
-                reloading = true;
-                window.location.reload();
+                loadRelease(version);
             }
         } catch {
             // Keep the current screen usable during network or deployment outages.
