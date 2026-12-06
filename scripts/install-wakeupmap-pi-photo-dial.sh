@@ -33,13 +33,15 @@ class PhotoDial:
             )
             self.script_id = result["identifier"]
             self.driver = driver
-        _, high, low = self.spi.xfer2([1, 0x80, 0])
-        raw = ((high & 3) << 8) | low
-        value = min(1.0, max(0.0, (raw - 8) / 1007))
+        samples = []
+        for _ in range(5):
+            _, high, low = self.spi.xfer2([1, 0x80, 0])
+            samples.append(((high & 3) << 8) | low)
+        value = sorted(samples)[2] / 1023
         if self.reverse:
             value = 1 - value
         now = time.monotonic()
-        if self.last_value is not None and abs(value - self.last_value) < 0.008 and now - self.last_sent < 0.7:
+        if self.last_value is not None and abs(value - self.last_value) < 0.008 and now - self.last_sent < 0.25:
             return
         ready = driver.execute_script(
             "return typeof window.wakeupPhotoDial === 'function' && window.wakeupPhotoDial(arguments[0]);",
@@ -55,7 +57,7 @@ def poll(app):
     """Called by the existing main loop; failures leave the button flow running."""
     import os
 
-    if os.getenv("WAKEUPMAP_PHOTO_DIAL") != "1" or app.is_processing_button:
+    if os.getenv("WAKEUPMAP_PHOTO_DIAL") != "1":
         return
     driver = getattr(app.web_controller, "driver", None)
     if not driver or time.monotonic() < getattr(app, "_photo_dial_retry", 0):
@@ -72,7 +74,8 @@ WAKEUP_SCRIPT_EOF
 cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
 (() => {
     if (window.wakeupPhotoDial) return;
-    let selected, map, wrapped, overlay, canvas, picture, waiting, shownUrl;
+    let selected, map, markerLayer, wrapped, overlay, canvas, picture, shownUrl;
+    let waitingKey, waitingMarker, waitingAnimation;
     let position = 0;
     let arrival = null;
     let frame = 0;
@@ -86,6 +89,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
                 return draw.apply(this, arguments);
             }
             map = journeyMap;
+            markerLayer = layer;
             selected = events.find(event => event.id === options.activeId);
             const onSelect = options.onSelect;
             const result = draw.call(this, journeyMap, layer, events, presses, {
@@ -145,24 +149,36 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         canvas.style.imageRendering = 'pixelated';
         picture.style.objectFit = 'cover';
         overlay.append(canvas, picture);
-        waiting = document.createElement('span');
-        waiting.id = 'wakeup-photo-dial-waiting';
-        waiting.setAttribute('role', 'status');
-        waiting.setAttribute('aria-label', '照片準備中');
-        Object.assign(waiting.style, {
-            position: 'fixed', width: '9px', height: '9px', display: 'none',
-            zIndex: '9999', background: '#00dc47', pointerEvents: 'none',
-            boxShadow: '-12px 3px #00a738, 12px -3px #7fff9c, 0 0 0 2px #173327',
-        });
-        document.body.append(overlay, waiting);
-        if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            waiting.animate([
-                {transform: 'translate(-50%, -50%)'},
-                {transform: 'translate(-50%, -14px)'},
-                {transform: 'translate(-50%, -50%)'},
-            ], {duration: 950, iterations: Infinity, easing: 'steps(4, end)'});
-        } else {
-            waiting.style.transform = 'translate(-50%, -50%)';
+        document.body.append(overlay);
+    }
+
+    function stopWaiting() {
+        waitingAnimation?.cancel();
+        waitingAnimation = waitingMarker = waitingKey = null;
+    }
+
+    function pulseMarker(key) {
+        const title = selected.localTime + ' · ' + selected.title;
+        function findMarker(layer) {
+            const element = layer.getElement?.();
+            const circle = element?.querySelector('span');
+            if (circle && layer.options?.title === title) return circle;
+            for (const child of layer.getLayers?.() || []) {
+                const match = findMarker(child);
+                if (match) return match;
+            }
+            return null;
+        }
+        const circle = findMarker(markerLayer) ||
+            map.getContainer().querySelector('.leaflet-marker-icon > span[style*="background: rgb(0, 255, 0)"]');
+        if (waitingKey === key && waitingMarker === circle) return;
+        stopWaiting();
+        waitingKey = key;
+        waitingMarker = circle;
+        if (circle && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            waitingAnimation = circle.animate([
+                {translate: '0 0'}, {translate: '0 -5px'}, {translate: '0 0'},
+            ], {duration: 950, iterations: Infinity, easing: 'ease-in-out'});
         }
     }
 
@@ -175,7 +191,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     function hide() {
         cancelArrival();
         if (overlay) overlay.style.display = 'none';
-        if (waiting) waiting.style.display = 'none';
+        stopWaiting();
     }
 
     function paint() {
@@ -194,20 +210,31 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             const eventId = selected.id;
             imageFor(userName, eventId).then(image => {
                 state.image = image;
-                if (position > 0.02 && selected?.id === eventId &&
-                    waiting?.style.display === 'block' &&
-                    !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-                    arrival = {key, started: performance.now()};
-                }
-                paint();
+                state.animateOnSample = waitingKey === key;
+                // Let the next ADC sample set the reveal size, even if the
+                // photograph finished while a browser command was in flight.
             }).catch(error => {
                 state.retryAt = Date.now() + 30000;
                 console.warn('WakeUpMap photo dial:', error.message);
             });
         }
         if (position <= 0.02) {
+            state.animateOnSample = false;
             hide();
             return;
+        }
+        if (!state.image) {
+            cancelArrival();
+            if (overlay) overlay.style.display = 'none';
+            pulseMarker(key);
+            return;
+        }
+        stopWaiting();
+        if (state.animateOnSample) {
+            state.animateOnSample = false;
+            if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                arrival = {key, started: performance.now()};
+            }
         }
         if (!overlay) buildOverlay();
         const w = window.innerWidth, h = window.innerHeight;
@@ -215,18 +242,9 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         const rect = map.getContainer().getBoundingClientRect();
         const x = Math.max(0, Math.min(w, rect.left + point.x));
         const y = Math.max(0, Math.min(h, rect.top + point.y));
-        if (!state.image) {
-            cancelArrival();
-            overlay.style.display = 'none';
-            waiting.style.left = x + 'px';
-            waiting.style.top = y + 'px';
-            waiting.style.display = 'block';
-            return;
-        }
-        waiting.style.display = 'none';
         if (arrival && arrival.key !== key) cancelArrival();
-        let opening = position >= 0.99 ? 1 : position;
-        const coverRadius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24;
+        let opening = position;
+        const coverRadius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y));
         if (arrival) {
             const elapsed = Math.min(1, (performance.now() - arrival.started) / 520);
             if (elapsed < 1) {
@@ -244,7 +262,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         }
         const radius = opening * coverRadius;
         overlay.style.display = 'block';
-        const full = !arrival && position >= 0.99;
+        const full = !arrival && position === 1;
         picture.style.visibility = full ? 'visible' : 'hidden';
         canvas.style.visibility = full ? 'hidden' : 'visible';
         const image = state.image;
@@ -317,7 +335,7 @@ if "# WakeUpMap photo dial" not in source:
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde',), 'photo_dial.js': ('618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde',), 'photo_dial.js': ('5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
