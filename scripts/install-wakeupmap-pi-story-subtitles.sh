@@ -89,16 +89,17 @@ class PhotoDial:
             manager = app.audio_manager
             audio = []
             synthesize = getattr(manager, "_generate_audio_openai_direct", None)
-            for text in request["sentences"]:
+            for clip in request["clips"]:
                 if self.active_event != event_id or not app.running:
                     return
-                file = (synthesize(text, "zh-TW") if synthesize else None) or manager._generate_audio(text, "zh-TW")
+                text, language = clip["text"], clip["language"]
+                file = (synthesize(text, language) if synthesize else None) or manager._generate_audio(text, language)
                 if not file:
                     app.logger.warning("故事字幕：有語音片段未能準備")
                     return
                 audio.append(file)
-            for text, file in zip(request["sentences"], audio):
-                if not app.running or not cue(text):
+            for clip, file in zip(request["clips"], audio):
+                if not app.running or not cue(clip["text"]):
                     return
                 if not self._play_sentence(app, manager, file, event_id):
                     return
@@ -179,7 +180,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     let waitingKey, waitingMarker, waitingAnimation;
     let position = 0;
     let lastCamera;
-    let layout = 'classic', hud, hudCity, hudCountry, hudTime, subtitle, narration, subtitlePressId;
+    let layout = 'classic', hud, hudCity, hudFlag, hudCountry, hudGreeting, hudTime, subtitle, narration, subtitlePressId;
     let displayedId, subtitleText;
     const sentenceSegments = new Intl.Segmenter('zh-Hant', {granularity: 'sentence'});
 
@@ -197,7 +198,12 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         if (!ending || !story) return;
         const body = story.endsWith(ending) ? story.slice(0, -ending.length) : story;
         const lines = [...sentences(body), ending];
-        narration = {id: event.id, sentences: lines, ending};
+        const clips = lines.map(text => ({text, language: 'zh-TW'}));
+        const greeting = event.localGreeting?.trim();
+        if (greeting && clips[0].text !== greeting) {
+            clips.unshift({text: greeting, language: event.greetingLanguage || 'zh-TW'});
+        }
+        narration = {id: event.id, clips, ending};
         subtitlePressId = event.id;
         displayedId = event.id;
         subtitleText = '';
@@ -222,7 +228,16 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
                 padding: .65em .9em .7em; border-radius: 0 8px 8px 0;
             }
             #wakeup-subtitle-hud .wakeup-caption-city { font-size: clamp(24px, 4vw, 53px); font-weight: 750; line-height: 1.1; }
-            #wakeup-subtitle-hud .wakeup-caption-meta { font-size: clamp(13px, 1.65vw, 22px); margin-top: .35em; }
+            #wakeup-subtitle-hud .wakeup-caption-meta {
+                font-size: clamp(17px, 2.3vw, 30px); line-height: 1.22; margin-top: .3em;
+                font-weight: 600; font-variant-numeric: tabular-nums;
+            }
+            #wakeup-subtitle-hud .wakeup-caption-country { display: flex; align-items: center; gap: .45em; }
+            #wakeup-subtitle-hud .wakeup-caption-country img {
+                width: 1.27em; height: .95em; flex: none; object-fit: contain;
+            }
+            #wakeup-subtitle-hud .wakeup-caption-greeting { color: #9affb2; overflow-wrap: anywhere; }
+            #wakeup-subtitle-hud .wakeup-caption-greeting:empty { display: none; }
             #wakeup-subtitle-hud .wakeup-caption-line {
                 position: absolute; bottom: clamp(18px, 5vh, 56px); left: 50%; transform: translateX(-50%);
                 width: max-content; max-width: 86vw; text-align: center;
@@ -238,11 +253,20 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         place.className = 'wakeup-caption-place';
         hudCity = document.createElement('div');
         hudCity.className = 'wakeup-caption-city';
-        hudCountry = document.createElement('div');
-        hudCountry.className = 'wakeup-caption-meta';
+        const countryRow = document.createElement('div');
+        countryRow.className = 'wakeup-caption-meta wakeup-caption-country';
+        hudFlag = document.createElement('img');
+        hudFlag.alt = '';
+        hudFlag.hidden = true;
+        hudFlag.addEventListener('error', () => { hudFlag.hidden = true; });
+        hudCountry = document.createElement('span');
+        countryRow.append(hudFlag, hudCountry);
         hudTime = document.createElement('div');
         hudTime.className = 'wakeup-caption-meta';
-        place.append(hudCity, hudCountry, hudTime);
+        hudGreeting = document.createElement('div');
+        hudGreeting.className = 'wakeup-caption-meta wakeup-caption-greeting';
+        hudGreeting.dir = 'auto';
+        place.append(hudCity, countryRow, hudTime, hudGreeting);
         subtitle = document.createElement('div');
         subtitle.className = 'wakeup-caption-line';
         subtitle.setAttribute('aria-live', 'off');
@@ -261,6 +285,16 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         }
         hudCity.textContent = text('cityName');
         hudCountry.textContent = text('countryName');
+        const originalFlag = document.getElementById('countryFlag');
+        const flag = originalFlag?.getAttribute('src');
+        if (!flag || originalFlag.style.display === 'none') {
+            hudFlag.hidden = true;
+        } else if (hudFlag.getAttribute('src') !== flag) {
+            hudFlag.hidden = false;
+            hudFlag.src = flag;
+        }
+        hudGreeting.textContent = selected?.localGreeting || (!selected ? text('localGreeting') : '');
+        hudGreeting.lang = selected?.greetingLanguage || '';
         hudTime.textContent = [selected?.localDate?.replaceAll('-', '/') || text('wakeupDate'),
             selected?.localTime].filter(Boolean).join('  ·  ');
         if (subtitle.textContent !== subtitleText) subtitle.textContent = subtitleText;
@@ -625,7 +659,7 @@ for offset, insertion in sorted(additions, reverse=True):
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc'), 'photo_dial.js': ('1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
