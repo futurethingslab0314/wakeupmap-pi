@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -gt 0 ]]; then echo "Run without arguments; installs in ~/wakeupmap-pi." >&2; exit 2; fi
+package_dir=$(mktemp -d)
+trap 'rm -rf -- "$package_dir"' EXIT
+cat > "$package_dir/photo_dial.py" <<'WAKEUP_SCRIPT_EOF'
+"""Read MCP3008 CH0 and pass its position to the kiosk page."""
+import atexit
+import time
+from pathlib import Path
+
+
+class PhotoDial:
+    def __init__(self, reverse=False):
+        import spidev
+
+        self.reverse = reverse
+        self.script = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
+        self.spi = spidev.SpiDev()
+        self.spi.open(0, 0)
+        self.spi.mode = 0
+        self.spi.max_speed_hz = 500_000
+        atexit.register(self.spi.close)
+        self.last_value = None
+        self.last_sent = 0
+        self.driver = None
+        self.script_id = None
+
+    def tick(self, driver):
+        if driver is not self.driver:
+            result = driver.execute_cdp_cmd(
+                "Page.addScriptToEvaluateOnNewDocument", {"source": self.script}
+            )
+            self.script_id = result["identifier"]
+            self.driver = driver
+        _, high, low = self.spi.xfer2([1, 0x80, 0])
+        raw = ((high & 3) << 8) | low
+        value = min(1.0, max(0.0, (raw - 8) / 1007))
+        if self.reverse:
+            value = 1 - value
+        now = time.monotonic()
+        if self.last_value is not None and abs(value - self.last_value) < 0.008 and now - self.last_sent < 0.7:
+            return
+        ready = driver.execute_script(
+            "return typeof window.wakeupPhotoDial === 'function' && window.wakeupPhotoDial(arguments[0]);",
+            value,
+        )
+        if not ready:
+            driver.execute_script(self.script)
+            driver.execute_script("window.wakeupPhotoDial?.(arguments[0]);", value)
+        self.last_value, self.last_sent = value, now
+
+
+def poll(app):
+    """Called by the existing main loop; failures leave the button flow running."""
+    import os
+
+    if os.getenv("WAKEUPMAP_PHOTO_DIAL") != "1" or app.is_processing_button:
+        return
+    driver = getattr(app.web_controller, "driver", None)
+    if not driver or time.monotonic() < getattr(app, "_photo_dial_retry", 0):
+        return
+    try:
+        if not hasattr(app, "_photo_dial"):
+            app._photo_dial = PhotoDial(os.getenv("WAKEUPMAP_PHOTO_DIAL_REVERSE") == "1")
+            app.logger.info("照片旋鈕：MCP3008 CH0 已啟用")
+        app._photo_dial.tick(driver)
+    except Exception as error:
+        app._photo_dial_retry = time.monotonic() + 5
+        app.logger.warning("照片旋鈕暫停，5 秒後重試：%s", type(error).__name__)
+WAKEUP_SCRIPT_EOF
+cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
+(() => {
+    if (window.wakeupPhotoDial) return;
+    let selected, map, wrapped, overlay, canvas, picture, shownUrl;
+    let position = 0;
+    const images = new Map();
+
+    function installHook() {
+        const draw = window.drawJourneyNodes;
+        if (typeof draw !== 'function' || draw === wrapped) return;
+        wrapped = function (journeyMap, layer, events, presses, options) {
+            if (!options?.activeId || typeof options.onSelect !== 'function') {
+                return draw.apply(this, arguments);
+            }
+            map = journeyMap;
+            selected = events.find(event => event.id === options.activeId);
+            const onSelect = options.onSelect;
+            const result = draw.call(this, journeyMap, layer, events, presses, {
+                ...options,
+                onSelect(id) {
+                    const result = onSelect.apply(this, arguments);
+                    selected = events.find(event => event.id === id);
+                    paint();
+                    return result;
+                },
+            });
+            paint();
+            return result;
+        };
+        window.drawJourneyNodes = wrapped;
+    }
+
+    async function imageFor(userName, eventId) {
+        for (let attempt = 0; attempt < 15; attempt++) {
+            const response = await fetch('/api/journey', {
+                method: 'POST',
+                cache: 'no-store',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({userName, eventId, action: 'event-image'}),
+                signal: AbortSignal.timeout(185000),
+            });
+            if (response.status === 202) {
+                await new Promise(resolve => setTimeout(resolve, 3000));
+                continue;
+            }
+            if (!response.ok) throw Error('HTTP ' + response.status);
+            const {imageUrl} = await response.json();
+            if (!imageUrl) throw Error('No event image URL');
+            const image = new Image();
+            image.src = imageUrl;
+            await image.decode();
+            return image;
+        }
+        throw Error('Event image still pending');
+    }
+
+    function buildOverlay() {
+        overlay = document.createElement('div');
+        overlay.id = 'wakeup-photo-dial-overlay';
+        Object.assign(overlay.style, {
+            position: 'fixed', inset: '0', zIndex: '9999',
+            pointerEvents: 'none', display: 'none',
+        });
+        canvas = document.createElement('canvas');
+        picture = document.createElement('img');
+        picture.alt = '';
+        for (const element of [canvas, picture]) {
+            Object.assign(element.style, {
+                position: 'absolute', inset: '0', width: '100%', height: '100%',
+            });
+        }
+        canvas.style.imageRendering = 'pixelated';
+        picture.style.objectFit = 'cover';
+        overlay.append(canvas, picture);
+        document.body.append(overlay);
+    }
+
+    function hide() {
+        if (overlay) overlay.style.display = 'none';
+    }
+
+    function paint() {
+        const eventTitle = document.getElementById('journeyLocalTime');
+        if (!selected || !map || !(position > 0.02) || !eventTitle?.getClientRects().length ||
+            !eventTitle.textContent.startsWith(selected.localTime + ' · ' + selected.place)) {
+            hide();
+            return;
+        }
+        const userName = String(window.env?.USER_NAME || 'YuPie').trim();
+        const key = JSON.stringify([userName, selected.id, selected.imageRevision]);
+        let state = images.get(key);
+        if (!state || state.retryAt < Date.now()) {
+            state = {};
+            images.set(key, state);
+            imageFor(userName, selected.id).then(image => {
+                state.image = image;
+                paint();
+            }).catch(error => {
+                state.retryAt = Date.now() + 30000;
+                console.warn('WakeUpMap photo dial:', error.message);
+            });
+        }
+        if (!state.image) {
+            hide();
+            return;
+        }
+        if (!overlay) buildOverlay();
+        const w = window.innerWidth, h = window.innerHeight;
+        const point = map.latLngToContainerPoint(selected.point);
+        const rect = map.getContainer().getBoundingClientRect();
+        const x = Math.max(0, Math.min(w, rect.left + point.x));
+        const y = Math.max(0, Math.min(h, rect.top + point.y));
+        const radius = (position >= 0.99 ? 1 : position) *
+            (Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24);
+        overlay.style.clipPath = `circle(${radius}px at ${x}px ${y}px)`;
+        overlay.style.display = 'block';
+        const full = position >= 0.96;
+        picture.style.visibility = full ? 'visible' : 'hidden';
+        canvas.style.visibility = full ? 'hidden' : 'visible';
+        const image = state.image;
+        if (shownUrl !== image.src) {
+            picture.src = image.src;
+            shownUrl = image.src;
+        }
+        if (full) return;
+        const pixel = Math.round(22 - position * 19);
+        canvas.width = Math.max(1, Math.ceil(w / pixel));
+        canvas.height = Math.max(1, Math.ceil(h / pixel));
+        const scale = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
+        const iw = image.naturalWidth * scale, ih = image.naturalHeight * scale;
+        canvas.getContext('2d').drawImage(image, (canvas.width - iw) / 2, (canvas.height - ih) / 2, iw, ih);
+    }
+
+    window.wakeupPhotoDial = value => {
+        installHook();
+        position = Math.max(0, Math.min(1, Number(value) || 0));
+        paint();
+        return true;
+    };
+    // Runs at document start after kiosk refreshes. Hook the map helper before use.
+    document.addEventListener('DOMContentLoaded', installHook, {once: true, capture: true});
+    installHook();
+})();
+WAKEUP_SCRIPT_EOF
+cat > "$package_dir/install.py" <<'WAKEUP_SCRIPT_EOF'
+import ast
+import re
+import shutil
+import tempfile
+from pathlib import Path
+import sys
+
+root = Path.home() / "wakeupmap-pi"
+folder = root / "raspberrypi-dsi"
+entry = folder / "main_web_dsi.py"
+source = entry.read_text()
+tree = ast.parse(source)
+app = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "WakeUpMapWebApp")
+run = next(node for node in app.body if isinstance(node, ast.FunctionDef) and node.name == "run")
+guard = ast.dump(ast.parse("self.running and not self._stop_event.is_set()", mode="eval").body)
+loops = [node for node in ast.walk(run) if isinstance(node, ast.While) and ast.dump(node.test) == guard]
+if len(loops) != 1:
+    sys.exit("主迴圈與預期不同，尚未修改檔案。")
+lines = source.splitlines(keepends=True)
+if "# WakeUpMap photo dial" not in source:
+    loop = loops[0]
+    indent = " " * (loop.col_offset + 4)
+    lines[loop.lineno:loop.lineno] = [indent+s+"\n" for s in (
+        "# WakeUpMap photo dial", "from photo_dial import poll as poll_photo_dial", "poll_photo_dial(self)")]
+new_source = "".join(lines)
+compile(new_source, str(entry), "exec")
+assets = Path(__file__).parent
+for name in ("photo_dial.py", "photo_dial.js"):
+    target = folder / name
+    if target.exists() and target.read_bytes() != (assets / name).read_bytes():
+        sys.exit(f"{name} 已存在且內容不同，尚未修改檔案。")
+env = root / ".env"
+old_env = env.read_text() if env.exists() else ""
+new_env, count = re.subn(r"(?m)^WAKEUPMAP_PHOTO_DIAL=.*$", "WAKEUPMAP_PHOTO_DIAL=1", old_env)
+if not count:
+    new_env = old_env.rstrip("\n") + "\nWAKEUPMAP_PHOTO_DIAL=1\n"
+
+backup = Path(tempfile.mkdtemp(prefix=".backup-photo-dial.", dir=folder))
+shutil.copy2(entry, backup / entry.name)
+if env.exists():
+    shutil.copy2(env, backup / ".env")
+
+def save(target, data, default=0o644):
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as file:
+        file.write(data)
+        staged = Path(file.name)
+    try:
+        staged.chmod((target.stat().st_mode & 0o777) if target.exists() else default)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+for name in ("photo_dial.py", "photo_dial.js"):
+    save(folder / name, (assets / name).read_bytes())
+save(entry, new_source.encode())
+save(env, new_env.encode(), 0o600)
+print("照片旋鈕已安裝。備份位置：", backup)
+WAKEUP_SCRIPT_EOF
+python3 "$package_dir/install.py"
