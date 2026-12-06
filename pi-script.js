@@ -817,6 +817,7 @@ function updateConnectionStatus(connected) {
         function renderStory(selected) {
             selectedJourneyEventId = selected.id;
             window.voiceStoryContent = selected.story;
+            window.voiceStoryDisplayed = true;
             const byId = id => document.getElementById(id);
             byId('cityName').textContent = journey.record.city_zh || journey.record.city;
             byId('countryName').textContent = journey.record.country_zh || journey.record.country;
@@ -844,6 +845,12 @@ function updateConnectionStatus(connected) {
             const center = map.project(point, zoom).subtract(L.point(width / 2, 0));
             return map.unproject(center, zoom);
         }
+        function selectPhotoEvent(selected) {
+            window.wakeupJourneyPhotoSelection = {
+                event: selected, map, layer: historyMarkersLayer, userName: getConfiguredUserName()
+            };
+        }
+        selectPhotoEvent(event);
         if (focus) map.setView(centerForPoint(event.point, 15), 15, {animate: false});
         window.drawJourneyNodes(map, historyMarkersLayer, journey.events, journey.presses || [], {
             activeId: event.id,
@@ -855,7 +862,10 @@ function updateConnectionStatus(connected) {
             groupLabel: count => `展開 ${count} 個偷看節點`,
             onSelect: id => {
                 const selected = journey.events.find(item => item.id === id);
-                if (selected) renderStory(selected);
+                if (selected) {
+                    renderStory(selected);
+                    selectPhotoEvent(selected);
+                }
             },
         });
     }
@@ -887,6 +897,7 @@ function updateConnectionStatus(connected) {
         // Use the saved story as-is, without invoking Pi story generation or playback.
         window.voiceStoryDisplayed = true;
         window.voiceStoryContent = story;
+        window.wakeupJourneyPhotoSelection = null;
         document.getElementById('journeyLocalTime').hidden = true;
         stopTypeWriterEffect();
         updateResultData({...city, city: record.city_zh || city.name, greeting, story});
@@ -2336,8 +2347,6 @@ function updateResultData(data) {
         const storyTextEl = document.getElementById('storyText');
         if (storyTextEl) {
             console.log('✅ 故事文字元素檢查通過');
-            // 添加測試內容，確保元素可見
-            storyTextEl.textContent = '等待故事內容...';
             storyTextEl.style.display = 'block';
             storyTextEl.style.visibility = 'visible';
         } else {
@@ -2356,7 +2365,16 @@ document.addEventListener('DOMContentLoaded', () => {
     
     // 🔧 首先確保初始狀態正確
     ensureInitialState();
-    void syncJourneyEvent();
+    const waiting = document.getElementById('waitingState');
+    if (waiting) waiting.style.visibility = 'hidden';
+    const showWaitingIfNeeded = () => {
+        if (waiting) waiting.style.removeProperty('visibility');
+    };
+    const restoreTimeout = setTimeout(showWaitingIfNeeded, 5000);
+    void syncJourneyEvent().finally(() => {
+        clearTimeout(restoreTimeout);
+        showWaitingIfNeeded();
+    });
     setInterval(syncJourneyEvent, 15000);
     
     console.log('🔍 初始狀態檢查:', {
@@ -2965,20 +2983,8 @@ window.checkTrajectory = function() {
     window.loadAndDisplayStoryFromFirebase = loadAndDisplayStoryFromNotion;
 
     async function forceDisplayStoryFromNotion() {
-        if (window.voiceStoryDisplayed && window.voiceStoryContent) {
-            return true;
-        }
-        const success = await loadAndDisplayStoryFromNotion();
-        if (success) return true;
-
-        const storyTextEl = document.getElementById('storyText');
-        if (storyTextEl) {
-            const backupStory = `Good Morning! 歡迎使用甦醒地圖！這是你的第一次體驗，今天將是一個全新的開始。讓我們一起探索這個世界的美好角落吧！`;
-            storyTextEl.textContent = '正在為你朗誦歡迎故事.....';
-            setTimeout(() => startStoryTypewriter(backupStory), 800);
-            return true;
-        }
-        return false;
+        await syncJourneyEvent();
+        return currentState === 'result' && Boolean(window.voiceStoryContent);
     }
 
     window.forceDisplayStoryFromNotion = forceDisplayStoryFromNotion;
