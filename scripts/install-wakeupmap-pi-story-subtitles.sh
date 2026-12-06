@@ -40,6 +40,18 @@ def prepare_subtitle_layout(controller):
         controller.logger.warning("未能在網頁載入前套用字幕版：%s", type(error).__name__)
 
 
+def stable_dial_sample(raw, previous):
+    # Keep a stable reference across both movement updates and idle polls.
+    # Separate endpoint entry and exit thresholds avoid flickering at either stop.
+    if raw <= 5 or (previous == 0 and raw <= 12):
+        return 0
+    if raw >= 1018 or (previous == 1023 and raw >= 1011):
+        return 1023
+    if previous is not None and abs(raw - previous) < 12:
+        return previous
+    return raw
+
+
 class PhotoDial:
     def __init__(self, reverse=False, layout="classic"):
         import spidev
@@ -55,6 +67,7 @@ class PhotoDial:
         self.spi.mode = 0
         self.spi.max_speed_hz = 500_000
         atexit.register(self.spi.close)
+        self.stable_raw = None
         self.last_value = None
         self.last_sent = 0
         self.driver = None
@@ -67,11 +80,12 @@ class PhotoDial:
         for _ in range(5):
             _, high, low = self.spi.xfer2([1, 0x80, 0])
             samples.append(((high & 3) << 8) | low)
-        value = sorted(samples)[2] / 1023
+        self.stable_raw = stable_dial_sample(sorted(samples)[2], self.stable_raw)
+        value = self.stable_raw / 1023
         if self.reverse:
             value = 1 - value
         now = time.monotonic()
-        if self.last_value is not None and abs(value - self.last_value) < 0.008 and now - self.last_sent < 0.25:
+        if value == self.last_value and now - self.last_sent < 0.25:
             return
         ready = driver.execute_script(
             "return typeof window.wakeupPhotoDial === 'function' && window.wakeupPhotoDial(arguments[0], arguments[1]);",
@@ -810,7 +824,7 @@ for offset, insertion in sorted(additions, reverse=True):
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '70254906633a68271900e33798d1bcf9945c28a1aa50358d0a4bd1b12cd2f3c6', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '6707973025b17306bdfc7090407c403a04dca2f3108e2e2d0939c15f63385b27', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'e4835aabce38e9b595183957a771e3aebbf7bd26bb5fd253e35bb1a096766127', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '70254906633a68271900e33798d1bcf9945c28a1aa50358d0a4bd1b12cd2f3c6', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc', 'b26da0fc3cb71adaac35a16245919a1173d258c263eecd516c459629faef91ab', 'fa6f40b2ae2182b503f4551bf21f69ee9e8fe5a2d89a91ff005beb4c542d0625'), 'photo_dial.js': ('0101e71d4975995daa825def25a69505dd9b222d73a8e883786fdfa4a064ee7a', '1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '17a8a602f7b6b1c1013c205a4ca6faff42c7437d5d9d78b8fbc32815859e42c8', '4f907e59412e7c901d3639a7ed0cb74e348d38a493bd633c8637e5e9f7e634e1', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '6707973025b17306bdfc7090407c403a04dca2f3108e2e2d0939c15f63385b27', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'e4835aabce38e9b595183957a771e3aebbf7bd26bb5fd253e35bb1a096766127', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
