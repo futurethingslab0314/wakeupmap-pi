@@ -74,6 +74,8 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     if (window.wakeupPhotoDial) return;
     let selected, map, wrapped, overlay, canvas, picture, waiting, shownUrl;
     let position = 0;
+    let arrival = null;
+    let frame = 0;
     const images = new Map();
 
     function installHook() {
@@ -164,7 +166,14 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         }
     }
 
+    function cancelArrival() {
+        arrival = null;
+        if (frame) window.cancelAnimationFrame(frame);
+        frame = 0;
+    }
+
     function hide() {
+        cancelArrival();
         if (overlay) overlay.style.display = 'none';
         if (waiting) waiting.style.display = 'none';
     }
@@ -182,8 +191,14 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         if (!state || state.retryAt < Date.now()) {
             state = {};
             images.set(key, state);
-            imageFor(userName, selected.id).then(image => {
+            const eventId = selected.id;
+            imageFor(userName, eventId).then(image => {
                 state.image = image;
+                if (position > 0.02 && selected?.id === eventId &&
+                    waiting?.style.display === 'block' &&
+                    !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                    arrival = {key, started: performance.now()};
+                }
                 paint();
             }).catch(error => {
                 state.retryAt = Date.now() + 30000;
@@ -201,6 +216,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         const x = Math.max(0, Math.min(w, rect.left + point.x));
         const y = Math.max(0, Math.min(h, rect.top + point.y));
         if (!state.image) {
+            cancelArrival();
             overlay.style.display = 'none';
             waiting.style.left = x + 'px';
             waiting.style.top = y + 'px';
@@ -208,10 +224,27 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             return;
         }
         waiting.style.display = 'none';
-        const radius = (position >= 0.99 ? 1 : position) *
-            (Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24);
+        if (arrival && arrival.key !== key) cancelArrival();
+        let opening = position >= 0.99 ? 1 : position;
+        const coverRadius = Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) + 24;
+        if (arrival) {
+            const elapsed = Math.min(1, (performance.now() - arrival.started) / 520);
+            if (elapsed < 1) {
+                const start = Math.min(opening, 9 / coverRadius);
+                opening = start + (opening - start) * (1 - (1 - elapsed) ** 3);
+                if (!frame) {
+                    frame = window.requestAnimationFrame(() => {
+                        frame = 0;
+                        paint();
+                    });
+                }
+            } else {
+                cancelArrival();
+            }
+        }
+        const radius = opening * coverRadius;
         overlay.style.display = 'block';
-        const full = position >= 0.99;
+        const full = !arrival && position >= 0.99;
         picture.style.visibility = full ? 'visible' : 'hidden';
         canvas.style.visibility = full ? 'hidden' : 'visible';
         const image = state.image;
@@ -284,7 +317,7 @@ if "# WakeUpMap photo dial" not in source:
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde',), 'photo_dial.js': ('618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde',), 'photo_dial.js': ('618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
