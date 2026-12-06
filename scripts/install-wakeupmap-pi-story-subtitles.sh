@@ -131,6 +131,25 @@ class PhotoDial:
         return True
 
 
+def subtitle_owns_press(app, result):
+    """Leave the original narration alone unless the subtitle queue owns this press."""
+    import os
+
+    if os.getenv("WAKEUPMAP_PI_STORY_LAYOUT") != "subtitles":
+        return False
+    driver = getattr(app.web_controller, "driver", None)
+    if not driver:
+        return False
+    try:
+        return bool(driver.execute_script(
+            "return window.wakeupSubtitleOwnsPress?.(arguments[0]) === true;",
+            bool(isinstance(result, dict) and result.get("journey")),
+        ))
+    except Exception as error:
+        app.logger.warning("字幕朗讀確認失敗：%s", type(error).__name__)
+        return False
+
+
 def poll(app):
     """Called by the existing main loop; failures leave the button flow running."""
     import os
@@ -160,7 +179,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
     let waitingKey, waitingMarker, waitingAnimation;
     let position = 0;
     let lastCamera;
-    let layout = 'classic', hud, hudCity, hudCountry, hudTime, subtitle, narration;
+    let layout = 'classic', hud, hudCity, hudCountry, hudTime, subtitle, narration, subtitlePressId;
     let displayedId, subtitleText;
     const sentenceSegments = new Intl.Segmenter('zh-Hant', {granularity: 'sentence'});
 
@@ -179,6 +198,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         const body = story.endsWith(ending) ? story.slice(0, -ending.length) : story;
         const lines = [...sentences(body), ending];
         narration = {id: event.id, sentences: lines, ending};
+        subtitlePressId = event.id;
         displayedId = event.id;
         subtitleText = '';
     }
@@ -380,6 +400,7 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
             loading?.classList.contains('active')) {
             lastCamera = null;
             narration = null;
+            subtitlePressId = null;
             displayedId = undefined;
             hide();
             return;
@@ -533,6 +554,12 @@ cat > "$package_dir/photo_dial.js" <<'WAKEUP_SCRIPT_EOF'
         return {ready: true, narration: next,
             activeEvent: layout === 'subtitles' && window.currentState === 'result' ? selected?.id : null};
     };
+    window.wakeupSubtitleOwnsPress = isJourneyResult => {
+        const current = window.wakeupJourneyPhotoSelection?.event || selected;
+        return layout === 'subtitles' && window.currentState === 'result' &&
+            Boolean(subtitlePressId && current?.id === subtitlePressId) &&
+            Boolean(isJourneyResult || window.debugStartTheDay === 'JOURNEY_READY');
+    };
     window.wakeupSubtitleCue = (id, text) => {
         const current = window.wakeupJourneyPhotoSelection?.event || selected;
         if (layout !== 'subtitles' || window.currentState !== 'result' || current?.id !== id) return false;
@@ -569,15 +596,36 @@ loops = [node for node in ast.walk(run) if isinstance(node, ast.While) and ast.d
 if len(loops) != 1:
     sys.exit("主迴圈與預期不同，尚未修改檔案。")
 lines = source.splitlines(keepends=True)
+additions = []
 if "# WakeUpMap photo dial" not in source:
     loop = loops[0]
     indent = " " * (loop.col_offset + 4)
-    lines[loop.lineno:loop.lineno] = [indent+s+"\n" for s in (
-        "# WakeUpMap photo dial", "from photo_dial import poll as poll_photo_dial", "poll_photo_dial(self)")]
+    additions.append((loop.lineno, [indent + line + "\n" for line in (
+        "# WakeUpMap photo dial", "from photo_dial import poll as poll_photo_dial", "poll_photo_dial(self)")]))
+if "# WakeUpMap single story narration" not in source:
+    short_press = next((node for node in app.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_handle_short_press"), None)
+    click = ast.dump(ast.parse("self.web_controller.click_start_button()", mode="eval").body)
+    calls = [node for node in ast.walk(short_press) if isinstance(node, ast.Assign)
+             and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+             and ast.dump(node.value) == click] if short_press else []
+    if len(calls) != 1:
+        sys.exit("短按處理與預期不同，尚未修改檔案。")
+    call = calls[0]
+    indent = " " * call.col_offset
+    result = call.targets[0].id
+    additions.append((call.end_lineno, [
+        indent + "# WakeUpMap single story narration\n",
+        indent + "from photo_dial import subtitle_owns_press\n",
+        indent + f"if subtitle_owns_press(self, {result}):\n",
+        indent + "    return\n",
+    ]))
+for offset, insertion in sorted(additions, reverse=True):
+    lines[offset:offset] = insertion
 new_source = "".join(lines)
 compile(new_source, str(entry), "exec")
 assets = Path(__file__).parent
-managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde'), 'photo_dial.js': ('1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
+managed_hashes = {'photo_dial.py': ('328af5c47ce72ed591cbfade9f5244d3ef6d0ca2b6001f709f59f608d8c567f6', '57dabb058f6a1c194ea6d46fc6da1ed945d3394f32870e853332b774d8914fde', '77b73d943d0160700e47c7b11000e407b2a49429d6b3a65bfa4fe1e69ee911cc'), 'photo_dial.js': ('1355747f6fe4f6f1ee93302b2c63d656074fd8dea86248497c8276e9f4062dc8', '5815d3a98dda2eb03dfa146440e7ea9f61b15856b27b8a91129b84c55418cb48', '618d8049dcfa43d74b48396ccc30f76d0e7d660ebc7de0cf5f47802783bbd62d', '68484e9930d91b8db91e6b20f2689d845dd5e51279a6b5a9685ff20346da3f6a', 'a0ccec7674d95bfcbdc9460bca6b6c360d5ed29b051a5fdff04a72e7b2c58e76', 'b385f8153325d974d912947665aa0a31d7928f33d0fabc45ff1e645decb9e023', 'dede75394a757652fcc862735837fc982b43bb5280431dc94e372f8fe06b65f6', 'e0cff6962e8bc47c680bd8b89badde9a22e8321ce0186cf850900afdf98dfe9a', 'ee1be936148c5ec96dcbdffcb156f4131812206d0f5f130ad0575ce9853bc075')}
 for name in ("photo_dial.py", "photo_dial.js"):
     target = folder / name
     if target.exists():
