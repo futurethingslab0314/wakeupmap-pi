@@ -812,7 +812,7 @@ function updateConnectionStatus(connected) {
         lastJourneyEventId = latest.id;
         lastJourneyPressCount = (journey.presses || []).length;
         const event = focus ? latest : journey.events.find(item => item.id === selectedJourneyEventId) || latest;
-        setState('result');
+        if (currentState !== 'result') setState('result');
 
         function renderStory(selected) {
             selectedJourneyEventId = selected.id;
@@ -2386,7 +2386,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setTimeout(() => {
         console.log('🗺️ 初始化背景地圖...');
         try {
-            initMainInteractiveMap(); // 初始化世界地圖作為背景
+            if (!mainInteractiveMap) initMainInteractiveMap();
             console.log('✅ 背景地圖初始化成功');
         } catch (error) {
             console.error('❌ 背景地圖初始化失敗:', error);
@@ -2452,7 +2452,11 @@ function initMainInteractiveMap(lat, lon, city, country) {
         
         // 創建新的地圖實例
         console.log('🗺️ 創建新的地圖實例');
+        // Keep tile gaps close to the map palette on the Pi display.
+        mapContainer.style.backgroundColor = '#dfdfdc';
         mainInteractiveMap = L.map('mainMapContainer', {
+            fadeAnimation: false,
+            zoomAnimation: false,
             center: [lat || 20, (lon || 0) - 3],
             zoom: 3,
             zoomControl: false,
@@ -2467,7 +2471,9 @@ function initMainInteractiveMap(lat, lon, city, country) {
         
         // 添加地圖瓦片 (灰黃配色)
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            attribution: ''
+            attribution: '',
+            updateWhenIdle: true,
+            keepBuffer: 4,
         }).addTo(mainInteractiveMap);
         
         // 🔧 強制重新計算地圖尺寸，防止 offsetWidth 錯誤
