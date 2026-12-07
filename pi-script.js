@@ -1091,6 +1091,17 @@ function updateConnectionStatus(connected) {
                 awakeningContent: {greeting: content.greeting, story: content.storyZh || content.story}
             };
             window.currentCityData = city;
+            const sharedStory = content.storyZh || content.story;
+            const restored = {...record, greeting: content.greeting, story_zh: sharedStory};
+            const usesSubtitles = window.wakeupQueueAwakeningNarration?.({
+                id: record.id, story: sharedStory, localGreeting: content.greeting,
+                greetingLanguage: content.greetingLanguage
+            });
+            if (usesSubtitles && showSyncedAwakening(restored, true)) {
+                window.wakeupSteadyResult = true;
+                window.debugStartTheDay = 'JOURNEY_READY';
+                return;
+            }
             await displayAwakeningResult(city);
             if (currentState === 'result') lastDisplayedAwakeningId = record.id;
         } catch (error) {
