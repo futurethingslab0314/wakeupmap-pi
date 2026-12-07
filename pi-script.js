@@ -973,7 +973,7 @@ function updateConnectionStatus(connected) {
         if (wakeButtonFeedback) return wakeButtonFeedback;
         const root = document.createElement('div');
         root.id = 'wakeup-button-progress';
-        root.style.cssText = 'position:fixed;z-index:10100;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;color:#fff;background:#17241e;padding:14px 24px;border-radius:12px;font-size:19px;text-align:center;box-shadow:0 4px 18px #0005';
+        root.style.cssText = 'position:fixed;z-index:10100;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;color:#fff;background:#17241e;box-sizing:border-box;width:max-content;max-width:calc(100vw - 32px);padding:20px clamp(16px,4vw,40px);border-radius:12px;font-size:clamp(28px,4.5vw,56px);font-weight:700;line-height:1.2;text-align:center;overflow-wrap:anywhere;box-shadow:0 4px 18px #0005';
         const ring = document.createElement('div');
         ring.style.cssText = 'width:44px;height:44px;border-radius:50%;margin:0 auto 8px;display:grid;place-items:center';
         const center = document.createElement('span');
@@ -994,7 +994,7 @@ function updateConnectionStatus(connected) {
         const {root, ring, label} = buttonFeedback();
         ring.hidden = false;
         ring.style.background = 'conic-gradient(#00ef46 ' + Math.round(value * 360) + 'deg, #45584d 0deg)';
-        label.textContent = value === 1 ? '放開即可起床' : '長按起床';
+        label.textContent = value === 1 ? '放開後定位今日的甦醒位置' : '長按甦醒';
         root.hidden = false;
     };
 
